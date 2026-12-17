@@ -4,21 +4,25 @@ const IpAddress = Io.net.IpAddress;
 const Socket = Io.net.Socket;
 const protocol = @import("protocol.zig");
 
+pub const max_peers_per_room: usize = 32;
+
 pub const SignalConfig = struct {
     listen_addr: IpAddress,
     peer_ttl_sec: u32 = 60,
+    enable_relay: bool = true,
 };
 
 const PeerSlot = struct {
     peer_id: [16]u8,
     pubkey: [32]u8,
+    virtual_ip: [4]u8,
     public_ep: protocol.Endpoint,
     local_ep: ?protocol.Endpoint,
     last_seen: Io.Timestamp,
 };
 
 const Room = struct {
-    slots: [2]?PeerSlot = .{ null, null },
+    slots: [max_peers_per_room]?PeerSlot = @splat(null),
 
     fn pruneExpired(self: *Room, now: Io.Timestamp, ttl_ms: i64) void {
         for (&self.slots) |*slot_opt| {
@@ -38,6 +42,15 @@ const Room = struct {
         return n;
     }
 
+    fn findByPeerId(self: *Room, peer_id: [16]u8) ?*PeerSlot {
+        for (&self.slots) |*slot_opt| {
+            if (slot_opt.*) |*slot| {
+                if (std.mem.eql(u8, &slot.peer_id, &peer_id)) return slot;
+            }
+        }
+        return null;
+    }
+
     fn upsert(self: *Room, new_slot: PeerSlot) void {
         // Update existing peer_id if already present.
         for (&self.slots) |*slot_opt| {
@@ -55,14 +68,17 @@ const Room = struct {
                 return;
             }
         }
-        // Both slots occupied by other peer_ids: replace the oldest slot.
-        const s0 = self.slots[0].?;
-        const s1 = self.slots[1].?;
-        if (s0.last_seen.nanoseconds <= s1.last_seen.nanoseconds) {
-            self.slots[0] = new_slot;
-        } else {
-            self.slots[1] = new_slot;
+        // Full room: replace the oldest slot.
+        var oldest_idx: usize = 0;
+        var oldest_ns: i96 = self.slots[0].?.last_seen.nanoseconds;
+        for (self.slots[1..], 1..) |slot_opt, idx| {
+            const ns = slot_opt.?.last_seen.nanoseconds;
+            if (ns < oldest_ns) {
+                oldest_ns = ns;
+                oldest_idx = idx;
+            }
         }
+        self.slots[oldest_idx] = new_slot;
     }
 };
 
@@ -72,6 +88,8 @@ pub const SignalServer = struct {
     socket: Socket,
     rooms: std.AutoHashMap([32]u8, Room),
     peer_ttl_ms: i64,
+    enable_relay: bool,
+    relayed_packets: std.atomic.Value(u64) = .init(0),
 
     pub fn init(gpa: std.mem.Allocator, io: Io, cfg: SignalConfig) !SignalServer {
         const sock = try cfg.listen_addr.bind(io, .{
@@ -84,6 +102,7 @@ pub const SignalServer = struct {
             .socket = sock,
             .rooms = std.AutoHashMap([32]u8, Room).init(gpa),
             .peer_ttl_ms = @as(i64, cfg.peer_ttl_sec) * 1000,
+            .enable_relay = cfg.enable_relay,
         };
     }
 
@@ -96,10 +115,20 @@ pub const SignalServer = struct {
         return self.socket.address;
     }
 
-    /// Processes a single incoming UDP datagram (exported so unit tests can drive it too).
+    /// Processes a single incoming UDP datagram (register or zero-knowledge relay_forward).
     pub fn handlePacket(self: *SignalServer, from: IpAddress, data: []const u8) !void {
-        const reg = protocol.RegisterMsg.decode(data) catch return;
+        const msg_type = protocol.parseCommonHeader(data) catch return;
         const now = Io.Timestamp.now(self.io, .awake);
+
+        switch (msg_type) {
+            .register => try self.handleRegister(from, data, now),
+            .relay_forward => self.handleRelayForward(from, data, now),
+            else => {},
+        }
+    }
+
+    fn handleRegister(self: *SignalServer, from: IpAddress, data: []const u8, now: Io.Timestamp) !void {
+        const reg = protocol.RegisterMsg.decode(data) catch return;
 
         const gop = try self.rooms.getOrPut(reg.room_hash);
         if (!gop.found_existing) {
@@ -110,61 +139,78 @@ pub const SignalServer = struct {
         room.pruneExpired(now, self.peer_ttl_ms);
 
         const observed_ep = protocol.Endpoint.fromIpAddress(from);
-        room.upsert(.{
+        const self_slot = PeerSlot{
             .peer_id = reg.peer_id,
             .pubkey = reg.pubkey,
+            .virtual_ip = reg.virtual_ip,
             .public_ep = observed_ep,
             .local_ep = reg.local_ep,
             .last_seen = now,
-        });
+        };
+        room.upsert(self_slot);
 
         const peer_count = room.count();
         var ack_buf: [protocol.RegisterAckMsg.wire_size]u8 = undefined;
         (protocol.RegisterAckMsg{
             .observed_ep = observed_ep,
             .peers_in_room = peer_count,
+            .relay_available = self.enable_relay,
         }).encode(&ack_buf);
         self.socket.send(self.io, &from, &ack_buf) catch {};
 
         var addr_buf: [64]u8 = undefined;
-        std.debug.print("[signal] REGISTER from {s} (room={x:0>2}{x:0>2}.., peers={d})\n", .{
+        var vip_buf: [32]u8 = undefined;
+        std.debug.print("[signal] REGISTER {s} vip={s} (room={x:0>2}{x:0>2}.., peers={d})\n", .{
             protocol.formatIpAddr(from, &addr_buf),
+            protocol.Cidr4.formatIp(reg.virtual_ip, &vip_buf),
             reg.room_hash[0],
             reg.room_hash[1],
             peer_count,
         });
 
-        // Once 2 peers are present in the room, exchange their endpoints & pubkeys!
-        if (room.slots[0]) |p0| {
-            if (room.slots[1]) |p1| {
-                var info_for_0: [protocol.PeerInfoMsg.wire_size]u8 = undefined;
-                (protocol.PeerInfoMsg{
-                    .peer_id = p1.peer_id,
-                    .pubkey = p1.pubkey,
-                    .public_ep = p1.public_ep,
-                    .local_ep = p1.local_ep,
-                }).encode(&info_for_0);
-                self.socket.send(self.io, &p0.public_ep.addr, &info_for_0) catch {};
+        // Full-mesh peer exchange: introduce the registering peer to EVERY other peer in the room.
+        var info_for_self: [protocol.PeerInfoMsg.wire_size]u8 = undefined;
+        var info_for_other: [protocol.PeerInfoMsg.wire_size]u8 = undefined;
+        (protocol.PeerInfoMsg{
+            .peer_id = self_slot.peer_id,
+            .pubkey = self_slot.pubkey,
+            .virtual_ip = self_slot.virtual_ip,
+            .public_ep = self_slot.public_ep,
+            .local_ep = self_slot.local_ep,
+        }).encode(&info_for_other);
 
-                var info_for_1: [protocol.PeerInfoMsg.wire_size]u8 = undefined;
-                (protocol.PeerInfoMsg{
-                    .peer_id = p0.peer_id,
-                    .pubkey = p0.pubkey,
-                    .public_ep = p0.public_ep,
-                    .local_ep = p0.local_ep,
-                }).encode(&info_for_1);
-                self.socket.send(self.io, &p1.public_ep.addr, &info_for_1) catch {};
+        for (room.slots) |slot_opt| {
+            const other = slot_opt orelse continue;
+            if (std.mem.eql(u8, &other.peer_id, &self_slot.peer_id)) continue;
 
-                var b0: [64]u8 = undefined;
-                var b1: [64]u8 = undefined;
-                std.debug.print("[signal] PAIRED {s} <-> {s} (room={x:0>2}{x:0>2}..)\n", .{
-                    protocol.formatIpAddr(p0.public_ep.addr, &b0),
-                    protocol.formatIpAddr(p1.public_ep.addr, &b1),
-                    reg.room_hash[0],
-                    reg.room_hash[1],
-                });
-            }
+            (protocol.PeerInfoMsg{
+                .peer_id = other.peer_id,
+                .pubkey = other.pubkey,
+                .virtual_ip = other.virtual_ip,
+                .public_ep = other.public_ep,
+                .local_ep = other.local_ep,
+            }).encode(&info_for_self);
+
+            self.socket.send(self.io, &self_slot.public_ep.addr, &info_for_self) catch {};
+            self.socket.send(self.io, &other.public_ep.addr, &info_for_other) catch {};
         }
+    }
+
+    fn handleRelayForward(self: *SignalServer, from: IpAddress, data: []const u8, now: Io.Timestamp) void {
+        if (!self.enable_relay) return;
+        const fwd = protocol.RelayForwardMsg.decode(data) catch return;
+
+        const room = self.rooms.getPtr(fwd.room_hash) orelse return;
+        const src_slot = room.findByPeerId(fwd.src_peer_id) orelse return;
+        // Refresh sender liveness & NAT endpoint in case of symmetric NAT port drift.
+        src_slot.last_seen = now;
+        src_slot.public_ep = protocol.Endpoint.fromIpAddress(from);
+
+        const dst_slot = room.findByPeerId(fwd.dst_peer_id) orelse return;
+        if (std.mem.eql(u8, &src_slot.peer_id, &dst_slot.peer_id)) return;
+
+        self.socket.send(self.io, &dst_slot.public_ep.addr, data) catch return;
+        _ = self.relayed_packets.fetchAdd(1, .monotonic);
     }
 
     pub fn pruneAll(self: *SignalServer) void {
@@ -188,11 +234,16 @@ pub const SignalServer = struct {
     pub fn run(self: *SignalServer, stop_flag: *const std.atomic.Value(bool)) !void {
         var addr_buf: [64]u8 = undefined;
         std.debug.print(
-            "[signal] listening on udp://{s} (peer TTL={d}s)\n",
-            .{ protocol.formatIpAddr(self.socket.address, &addr_buf), @divTrunc(self.peer_ttl_ms, 1000) },
+            "[signal] listening on udp://{s} (mesh max={d}/room, ttl={d}s, relay={s})\n",
+            .{
+                protocol.formatIpAddr(self.socket.address, &addr_buf),
+                max_peers_per_room,
+                @divTrunc(self.peer_ttl_ms, 1000),
+                if (self.enable_relay) "enabled (zero-knowledge)" else "disabled",
+            },
         );
 
-        var recv_buf: [protocol.max_udp_packet_size]u8 = undefined;
+        var recv_buf: [protocol.max_udp_packet_size + protocol.relay_header_len + 64]u8 = undefined;
         var last_prune = Io.Timestamp.now(self.io, .awake);
 
         while (!stop_flag.load(.acquire)) {
@@ -220,6 +271,8 @@ pub const SignalServer = struct {
                 std.debug.print("[signal] handle error: {s}\n", .{@errorName(err)});
             };
         }
-        std.debug.print("[signal] shutting down.\n", .{});
+        std.debug.print("[signal] shutting down (relayed={d} pkts).\n", .{
+            self.relayed_packets.load(.monotonic),
+        });
     }
 };

@@ -1,34 +1,32 @@
 # clickclick (`ckck`)
 
+[![Website](https://img.shields.io/badge/Website-clickclick.kregonia.shop-357cc2)](https://clickclick.kregonia.shop)
 [![Zig](https://img.shields.io/badge/Zig-0.17.1+-f7a41d?logo=zig&logoColor=white)](https://ziglang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux%20%7C%20Windows-success)](https://github.com/kregonia/clickclick/releases)
 
-**English** | [简体中文](README.zh-CN.md)
+[Official Website](https://clickclick.kregonia.shop) | **English** | [简体中文](README.zh-CN.md)
 
-**clickclick** (CLI binary: **`ckck`**) is a zero-dependency, cross-platform **P2P Virtual LAN** written in pure **Zig**.
+**clickclick** (CLI binary: **`ckck`**) is a zero-dependency, cross-platform **P2P Mesh Virtual LAN** written in pure **Zig**.
 
-It uses a lightweight public UDP signaling node **only once** to help two peers behind NAT discover each other and punch a UDP hole. Once the encrypted tunnel is established, **all traffic flows directly peer-to-peer** — you can even shut down the public signaling server and the virtual LAN stays alive indefinitely via NAT keepalives.
+Connect **3+ remote machines** into a full-mesh encrypted L3 virtual LAN with one-time UDP hole punching (ideal for low-latency LAN gaming like Minecraft, Don't Starve Together, and Overcooked!). Direct tunnels keep running even after the public signaling server shuts down; if both peers sit behind strict Symmetric NAT, `ckck` automatically falls back to a **zero-knowledge end-to-end encrypted Relay** while continuously probing in the background to upgrade back to direct P2P.
 
 ---
 
 ## Highlights
 
-- **One-Time Bootstrap, Signal-Free Direct P2P**: Public server only exchanges observed `IP:Port` + ephemeral public keys during initial pairing and never relays your data.
+- **Multi-Node Full Mesh (3+ Peers & L3 Virtual-IP Routing)**: Up to 32 peers per room with automatic virtual IPv4 routing (`10.10.0.1`, `10.10.0.2`, `10.10.0.3`, ...) plus subnet broadcast (`10.10.0.255`) and IPv4 multicast (`224.0.2.60` Minecraft LAN discovery) fan-out.
+- **Double-Symmetric NAT Encrypted Relay Fallback + Background Direct Upgrade**: Tries direct UDP hole punching first; if blocked by strict double-Symmetric NAT, automatically falls back to zero-knowledge ChaCha20-Poly1305 encrypted relay while probing direct candidates in the background every 5s to upgrade seamlessly back to `DIRECT`.
+- **Zero-Dependency TOML Config File**: Run `ckck init-config ckck.toml` to generate a ready-to-share config with a fresh 256-bit secret, then launch via `sudo ckck up -c ckck.toml` or `sudo ckck -c ckck.toml` (CLI flags override config values).
 - **Native Layer-3 TUN Across Desktop OSes**:
   - **macOS**: Native `utun` (`PF_SYSTEM` / `SYSPROTO_CONTROL`) with automatic `ifconfig` + subnet routing.
   - **Linux**: Native `/dev/net/tun` (`IFF_TUN | IFF_NO_PI`) with automatic `ip addr` / `ip link` setup (zero libc dependency when built with musl).
   - **Windows**: Dynamic `wintun.dll` ring session with automatic `netsh` IP & MTU configuration.
 - **Modern End-to-End Cryptography**:
-  - Ephemeral **X25519 ECDH** per session mixed with your Pre-Shared Key (PSK) via **HKDF-SHA256** into independent directional keys.
-  - **ChaCha20-Poly1305 AEAD** packet encryption and authentication.
-  - Handshake authenticated with **HMAC-SHA256(PSK, ...)** to reject random internet scanners.
-  - **64-packet sliding-window anti-replay** filter.
-- **Auto LAN Discovery & Lowest-RTT Path Selection**:
-  - Automatically detects each peer's physical LAN IP (ignoring loopback, Docker bridges, and proxy TUNs such as `198.18.0.0/15`).
-  - Probes both LAN and public NAT paths with encrypted RTT pings and seamlessly upgrades to the lowest-latency path.
-  - Supports **NAT port roaming** and fast automatic recovery if a peer restarts.
-- **Single Static Binary**: ~600 KB on macOS arm64, zero runtime dependencies.
+  - Ephemeral **X25519 ECDH** per peer pair mixed with your Pre-Shared Key (PSK) via **HKDF-SHA256** into independent directional keys.
+  - **ChaCha20-Poly1305 AEAD** with 8-byte `sender_tag` for O(1) multi-peer demuxing across NAT roaming and relay, plus **64-packet sliding-window anti-replay**.
+  - Handshake authenticated with **HMAC-SHA256(PSK, ...)** binding `room_hash`, `peer_id`, `pubkey`, `virtual_ip`, and `nonce`.
+- **Auto LAN Discovery & Lowest-RTT Path Selection**: Ignores Docker bridges & proxy TUNs (`198.18.0.0/15`), races LAN vs WAN paths, and seamlessly switches to the lowest-latency route.
 
 ---
 
@@ -59,9 +57,9 @@ Download the archive for your platform from the [GitHub Releases](https://github
 
 | Platform | Architecture | Asset |
 | :--- | :--- | :--- |
-| macOS | Apple Silicon (`arm64`) | `ckck-v0.1.0-macos-arm64.tar.gz` |
-| Linux | x86_64 (`amd64`, static musl) | `ckck-v0.1.0-linux-amd64.tar.gz` |
-| Windows | x86_64 (`amd64`) | `ckck-v0.1.0-windows-amd64.zip` |
+| macOS | Apple Silicon (`arm64`) | `ckck-v0.2.0-macos-arm64.tar.gz` |
+| Linux | x86_64 (`amd64`, static musl) | `ckck-v0.2.0-linux-amd64.tar.gz` |
+| Windows | x86_64 (`amd64`) | `ckck-v0.2.0-windows-amd64.zip` |
 
 Verify installation:
 
@@ -172,25 +170,33 @@ sudo ckck up --port 51820 --direct <PEER_A_IP>:51820 --secret <SECRET> --ip 10.1
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
+| `-c, --config <path>` | — | Load options from TOML config file (CLI overrides config) |
 | `-l, --listen <ip:port>` | `0.0.0.0:9876` | UDP listen address |
 | `--ttl <seconds>` | `60` | Room registration expiry TTL |
+| `--no-relay` | `false` | Disable zero-knowledge encrypted relay fallback |
 
 ### `ckck up`
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `-s, --signal <host:port>` | — | Public UDP signaling server address (supports DNS) |
+| `-c, --config <path>` | — | Load options from TOML config file (CLI overrides config) |
+| `-s, --signal <host:port>` | — | Public UDP signaling/relay server address (supports DNS) |
+| `--relay <host:port>` | *(reuses signal)* | Explicit encrypted relay UDP address |
+| `--no-relay` | `false` | Disable encrypted relay fallback (direct P2P only) |
+| `--relay-fallback-ms <ms>` | `3000` | Wait ms before falling back to encrypted relay |
+| `--direct-probe-sec <sec>` | `5` | Background direct-upgrade probe interval while relaying |
+| `--force-relay` | `false` | Force encrypted relay path (for testing/troubleshooting) |
 | `--direct <host:port>` | — | Direct peer UDP address (skips signaling) |
-| `-r, --room <name>` | `default` | Room name shared by both peers (hashed before sending) |
+| `-r, --room <name>` | `default` | Room name shared by mesh peers (hashed before sending) |
 | `-k, --secret <key>` | *(required)* | Pre-shared secret for mutual auth & key mixing |
-| `--ip <cidr>` | `10.10.0.1/24` | Local virtual LAN IPv4 address and prefix |
+| `--ip <cidr>` | `10.10.0.1/24` | Local virtual LAN IPv4 address and prefix (unique per peer) |
 | `--port <port>` | `0` (ephemeral) | Local UDP bind port |
 | `--local-ip <ip>` | *(auto-detected)* | Override auto-detected local LAN IP |
 | `--tun-name <name>` | `ckck0` / auto `utunN` | Virtual interface name |
 | `--mtu <bytes>` | `1380` | TUN interface MTU |
 | `--keepalive <seconds>` | `10` | NAT keepalive interval |
-| `--no-reconnect` | `false` | Never re-contact signal server even if peer goes silent |
-| `--no-tun` | `false` | Dry-run P2P hole punching + encrypted RTT probe mode |
+| `--no-reconnect` | `false` | Never re-contact signal server after direct link is up |
+| `--no-tun` | `false` | Dry-run mesh hole punching + encrypted RTT probe mode |
 
 ---
 
@@ -211,21 +217,21 @@ sudo ckck up --port 51820 --direct <PEER_A_IP>:51820 --secret <SECRET> --ip 10.1
   - `salt = SHA256("ckck-session-salt-v1:" || room_hash || min(pkA, pkB) || max(pkA, pkB))`
   - `prk = HKDF-SHA256-Extract(salt, dh_shared || psk)`
   - Two distinct directional 256-bit keys (`low-to-high`, `high-to-low`) expanded via `HKDF-SHA256-Expand`.
-- **Packet Framing**: `CK` magic (2B) + version (1B) + type (1B) + 64-bit big-endian counter (8B, also used as AEAD associated data and 96-bit ChaCha20 nonce) + ciphertext + 16-byte Poly1305 tag.
+- **Packet Framing (v2)**: `CK` magic (2B) + version (1B) + type (1B) + 8-byte `sender_tag` (for O(1) multi-peer Mesh demuxing) + 64-bit big-endian counter (8B, bound with header as 20B AEAD AAD) + ciphertext + 16-byte Poly1305 tag.
+- **Zero-Knowledge Relay Envelope**: Wraps the already end-to-end encrypted packet with `room_hash` + `src_peer_id` + `dst_peer_id`; the relay server never sees keys or plaintext.
 
 ---
 
-## Limitations & Roadmap
+## Roadmap
 
-- **Symmetric NAT**: If *both* peers are behind strict Symmetric NATs (e.g., some carrier 4G/5G or enterprise firewalls), pure UDP hole punching may fail.
-- **Planned next**:
-  - [ ] Multi-node Mesh virtual LAN (3+ peers with automatic virtual-IP routing table)
-  - [ ] Encrypted Relay fallback for double-Symmetric NAT with background upgrade to direct P2P
-  - [ ] Config file support & daemon mode
-  - [ ] Native desktop GUI powered by [GPUI Kit](https://gpui-kit.com/)
+- [x] Multi-node Mesh virtual LAN (3+ peers with automatic virtual-IP routing table & LAN broadcast/multicast fan-out)
+- [x] Encrypted Relay fallback for double-Symmetric NAT with continuous background upgrade back to direct P2P
+- [x] Config file support (`ckck.toml` + `ckck init-config`)
+- [ ] Background daemon mode (systemd / launchd)
+- [ ] Native desktop GUI powered by [GPUI Kit](https://gpui-kit.com/)
 
 ---
 
 ## License
 
-[MIT](LICENSE)
+[Official Website](https://clickclick.kregonia.shop) · [MIT](LICENSE)

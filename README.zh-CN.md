@@ -1,34 +1,35 @@
 # clickclick (`ckck`)
 
+[![官网](https://img.shields.io/badge/官网-clickclick.kregonia.shop-357cc2)](https://clickclick.kregonia.shop)
 [![Zig](https://img.shields.io/badge/Zig-0.17.1+-f7a41d?logo=zig&logoColor=white)](https://ziglang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Linux%20%7C%20Windows-success)](https://github.com/kregonia/clickclick/releases)
 
-[English](README.md) | **简体中文**
+[官方网站](https://clickclick.kregonia.shop) | [English](README.md) | **简体中文**
 
-**clickclick**（命令行二进制名称：**`ckck`**）是一个使用纯 **Zig** 编写的、零外部依赖的跨平台 **P2P 异地虚拟局域网**工具。
+**clickclick**（命令行二进制名称：**`ckck`**）是一个使用纯 **Zig** 编写的、零外部依赖的跨平台 **P2P 多节点 Mesh 异地虚拟局域网**工具。
 
-两台位于不同 NAT 后的设备仅在初次连接时借助一台极轻量的公网 UDP 信令节点交换地址并完成 UDP 打洞；**打洞建连后所有流量完全点对点加密直连，公网信令服务器可以直接关闭**，仅靠定时心跳包即可长期维持异地局域网连通。
+只需借助一台轻量公网 UDP 信令节点完成配对打洞，即可让 **3 台以上异地设备** 自动组成全互联虚拟局域网（原生三层 IPv4 路由表 + 局域网广播/组播泛洪，适合和异地好友低延迟联机玩 Minecraft、饥荒、胡闹厨房等）。直连建通后公网信令可直接关闭；若遇双端严格对称型 NAT 导致直连受阻，自动降级为**零知识端到端加密中继（Relay）**兜底，并在后台持续探测升级回 P2P 直连。
 
 ---
 
 ## 核心特性
 
-- **一次公网引导，后续彻底直连**：公网信令节点仅用于配对与交换公网映射地址，绝不转发业务流量，也不接触共享密钥；建连后关闭公网信令服务器依然正常通信。
+- **多节点 Mesh 全互联（3+ 设备虚拟 IP 路由表）**：同一房间最多支持 32 台设备全互联组网；`tun` 读取的 IPv4 单播包按目标虚拟 IP（如 `10.10.0.1` / `10.10.0.2` / `10.10.0.3`）精确路由到对应节点独立加密隧道，子网广播（`10.10.0.255`）与 IPv4 组播（如 Minecraft 局域网发现 `224.0.2.60`）自动泛洪至全部在线好友。
+- **双对称 NAT 加密中继兜底 + 后台自动升级直连**：默认优先并发 UDP 打洞直连（直连建通后可关闭公网节点）；若遇双端严格对称型 NAT 超时未通，自动降级为**零知识加密 Relay**（中继节点仅转发 `ChaCha20-Poly1305` 密文，绝不接触密钥），同时后台每 `5s` 持续向候选直连端点发探针，一旦直连打通立即无感升级回 `DIRECT`。
+- **零依赖 TOML 配置文件支持**：支持 `ckck init-config` 一键生成带随机 256-bit 密钥的 `ckck.toml`，通过 `ckck up -c ckck.toml` / `ckck signal -c ckck.toml` / `ckck -c ckck.toml` 启动，且命令行参数可覆盖配置文件中的任意字段。
 - **跨平台原生三层 TUN 虚拟网卡**：
   - **macOS**：原生调用内核 `utun`（`PF_SYSTEM` / `SYSPROTO_CONTROL`），自动通过 `ifconfig` + `route` 配置虚拟 IP 与网段路由。
   - **Linux**：原生调用 `/dev/net/tun`（`IFF_TUN | IFF_NO_PI`），自动通过 `ip` 配置网卡与 MTU（musl 静态编译零 libc 依赖）。
   - **Windows**：动态加载 `wintun.dll` 环形队列收发包，自动通过 `netsh` 配置静态 IP 与 MTU。
 - **端到端强加密与防重放**：
-  - 每次会话临时生成 **X25519** 密钥对完成 ECDH 协商，并与预共享密钥（PSK）通过 **HKDF-SHA256** 混合派生双向独立会话密钥。
-  - 所有数据帧、心跳包与探针包均采用 **ChaCha20-Poly1305 AEAD** 加密认证。
-  - 打洞握手阶段采用 **HMAC-SHA256(PSK, ...)** 双向认证，免疫公网扫描器干扰或劫持。
+  - 每次会话为每对节点独立生成 **X25519** 密钥对完成 ECDH 协商，并与预共享密钥（PSK）通过 **HKDF-SHA256** 混合派生双向独立会话密钥。
+  - 所有数据帧、心跳包与探针包均采用 **ChaCha20-Poly1305 AEAD** 加密认证（20B 协议头携带 8 字节 `sender_tag` + 64 位计数器作为 AAD，支持多节点 O(1) 解复用与 NAT 漫游）。
+  - 打洞握手阶段采用 **HMAC-SHA256(PSK, ...)** 双向认证（绑定 `room_hash`、`peer_id`、`pubkey`、`virtual_ip`、`nonce`），免疫公网扫描器干扰或劫持。
   - 内置 **64 包滑动窗口防重放**机制。
 - **自动局域网发现 + 最低延迟路径优选**：
   - 自动探测本机物理网卡局域网 IP（自动跳过回环、Docker 网桥、Clash/代理 `198.18.0.0/15` 等虚拟网卡）。
-  - 建连后对局域网与公网 NAT 候选路径并发测速，自动无缝切换至最低 RTT 路径（同局域网自动绕开代理与公网 NAT 发夹弯）。
-  - 支持 **NAT 端口漂移无感漫游**与对端重启自动快速恢复。
-- **单文件极简部署**：macOS arm64 产物仅 ~600 KB，无任何第三方运行时依赖。
+  - 建连后对局域网与公网 NAT 候选路径并发测速，自动无缝切换至最低 RTT 路径，支持 **NAT 端口漂移无感漫游**与对端重启自动快速恢复。
 
 ---
 
@@ -59,9 +60,9 @@
 
 | 系统 | 架构 | Release 文件 |
 | :--- | :--- | :--- |
-| macOS | Apple Silicon (`arm64`) | `ckck-v0.1.0-macos-arm64.tar.gz` |
-| Linux | x86_64 (`amd64`，musl 静态编译) | `ckck-v0.1.0-linux-amd64.tar.gz` |
-| Windows | x86_64 (`amd64`) | `ckck-v0.1.0-windows-amd64.zip` |
+| macOS | Apple Silicon (`arm64`) | `ckck-v0.2.0-macos-arm64.tar.gz` |
+| Linux | x86_64 (`amd64`，musl 静态编译) | `ckck-v0.2.0-linux-amd64.tar.gz` |
+| Windows | x86_64 (`amd64`) | `ckck-v0.2.0-windows-amd64.zip` |
 
 解压后检查版本：
 
@@ -95,7 +96,23 @@ zig build -Dtarget=x86_64-windows-gnu  -Doptimize=ReleaseSafe
 
 ## 快速上手
 
-### 1. 生成共享密钥（两端一致）
+### 0. 使用配置文件（推荐）
+
+一键生成带有随机 256-bit 共享密钥的 `ckck.toml`：
+
+```bash
+ckck init-config ckck.toml
+```
+
+发给各位好友后，每人只需把 `[network]` 里的 `ip` 分别改成 `10.10.0.1/24`、`10.10.0.2/24`、`10.10.0.3/24`…… 即可直接启动：
+
+```bash
+sudo ckck up -c ckck.toml
+# 也可省略子命令，按配置文件里的 mode = "up" / "signal" 自动运行：
+sudo ckck -c ckck.toml
+```
+
+### 1. 生成共享密钥（所有节点一致）
 
 ```bash
 ckck keygen
@@ -170,25 +187,33 @@ sudo ckck up --port 51820 --direct <设备A地址>:51820 --secret <密钥> --ip 
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `-l, --listen <ip:port>` | `0.0.0.0:9876` | 信令服务监听地址 |
+| `-c, --config <path>` | — | 从 TOML 配置文件加载参数（命令行参数优先覆盖） |
+| `-l, --listen <ip:port>` | `0.0.0.0:9876` | 信令与中继服务监听地址 |
 | `--ttl <seconds>` | `60` | 房间节点超时清理时间 |
+| `--no-relay` | `false` | 关闭加密中继，仅保留信令打洞引导 |
 
 ### `ckck up`
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `-s, --signal <host:port>` | — | 公网信令服务器 UDP 地址（支持域名） |
+| `-c, --config <path>` | — | 从 TOML 配置文件加载参数（命令行参数优先覆盖） |
+| `-s, --signal <host:port>` | — | 公网信令/中继服务器 UDP 地址（支持域名） |
+| `--relay <host:port>` | *（复用 signal）* | 显式指定加密中继地址 |
+| `--no-relay` | `false` | 禁用双对称 NAT 加密中继兜底 |
+| `--relay-fallback-ms <ms>` | `3000` | 直连打洞未通时自动切换加密中继的等待时间（毫秒） |
+| `--direct-probe-sec <sec>` | `5` | 中继模式下后台持续探测直连升级的周期（秒） |
+| `--force-relay` | `false` | 强制走加密中继路径（用于测试或排障） |
 | `--direct <host:port>` | — | 对端直连 UDP 地址（跳过信令） |
 | `-r, --room <name>` | `default` | 房间名（哈希后发送，不暴露明文） |
-| `-k, --secret <key>` | *（必填）* | 预共享密钥，用于双方认证与密钥派生 |
-| `--ip <cidr>` | `10.10.0.1/24` | 本机虚拟局域网 IPv4 地址与掩码 |
+| `-k, --secret <key>` | *（必填）* | 预共享密钥，用于全网节点认证与密钥派生 |
+| `--ip <cidr>` | `10.10.0.1/24` | 本机虚拟局域网 IPv4 地址与掩码（每台设备唯一） |
 | `--port <port>` | `0`（随机） | 本机 UDP 绑定端口 |
 | `--local-ip <ip>` | *（自动探测）* | 手动覆盖自动探测的本机局域网 IP |
 | `--tun-name <name>` | `ckck0` / 自动 `utunN` | 虚拟网卡名称 |
 | `--mtu <bytes>` | `1380` | 虚拟网卡 MTU |
 | `--keepalive <seconds>` | `10` | NAT 保活心跳间隔（秒） |
-| `--no-reconnect` | `false` | 即使对端失联也不再联系信令服务器 |
-| `--no-tun` | `false` | 不建虚拟网卡，仅测试打洞、加密与直连 RTT |
+| `--no-reconnect` | `false` | 直连建立后不再联系信令服务器 |
+| `--no-tun` | `false` | 不建虚拟网卡，仅测试 Mesh 打洞、加密与 RTT |
 
 ---
 
@@ -209,21 +234,21 @@ sudo ckck up --port 51820 --direct <设备A地址>:51820 --secret <密钥> --ip 
   - `salt = SHA256("ckck-session-salt-v1:" || room_hash || min(pkA, pkB) || max(pkA, pkB))`
   - `prk = HKDF-SHA256-Extract(salt, dh_shared || psk)`
   - 通过 `HKDF-SHA256-Expand` 派生出收发方向完全独立的 256-bit ChaCha20-Poly1305 密钥。
-- **数据帧格式**：`CK` 魔数（2B）+ 版本（1B）+ 类型（1B）+ 64 位大端单调递增计数器（8B，同时作为 AEAD 关联数据与 96 位 Nonce）+ 密文 + 16 字节 Poly1305 认证标签。
+- **数据帧格式（v2）**：`CK` 魔数（2B）+ 版本（1B）+ 类型（1B）+ 发送方标识 `sender_tag`（8B，用于 Mesh 多节点 O(1) 解复用）+ 64 位大端单调递增计数器（8B，与头部共同作为 20B AEAD 关联数据）+ 密文 + 16 字节 Poly1305 认证标签。
+- **零知识中继信封**：双对称 NAT 兜底时仅在外层附加 `room_hash` + `src_peer_id` + `dst_peer_id`，内层仍为完整的端到端加密数据帧，中继节点无法解密或篡改任何内容。
 
 ---
 
-## 已知边界与后续规划
+## 演进路线
 
-- **双端对称型 NAT**：若通信双方*同时*位于严格对称型 NAT（如部分运营商 4G/5G 或企业防火墙）下，纯 UDP 打洞可能失败。
-- **后续计划**：
-  - [ ] 多节点 Mesh 组网（支持 3+ 设备全互联与虚拟 IP 路由表）
-  - [ ] 双对称 NAT 加密中继兜底（Relay），并在后台持续探测升级回直连
-  - [ ] 配置文件支持与后台守护模式
-  - [ ] 基于 [GPUI Kit](https://gpui-kit.com/zh-CN/) 的跨平台原生桌面 GUI
+- [x] 多节点 Mesh 组网（支持 3+ 设备全互联、虚拟 IP 路由表与局域网广播/组播泛洪）
+- [x] 双对称 NAT 加密中继兜底（零知识 Relay），并在后台持续探测升级回直连
+- [x] 配置文件支持（`ckck.toml` 与 `ckck init-config`）
+- [ ] 后台守护模式（systemd / launchd）
+- [ ] 基于 [GPUI Kit](https://gpui-kit.com/zh-CN/) 的跨平台原生桌面 GUI
 
 ---
 
 ## 许可证
 
-[MIT](LICENSE)
+[官方网站](https://clickclick.kregonia.shop) · [MIT](LICENSE)

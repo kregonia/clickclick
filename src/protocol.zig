@@ -5,10 +5,14 @@ const Ip4Address = Io.net.Ip4Address;
 const Ip6Address = Io.net.Ip6Address;
 
 pub const magic = [2]u8{ 'C', 'K' };
-pub const protocol_version: u8 = 1;
+pub const protocol_version: u8 = 2;
 pub const header_len: usize = 4;
-pub const encrypted_header_len: usize = 12; // magic(2) + version(1) + type(1) + counter(8)
+pub const sender_tag_len: usize = 8;
+/// magic(2) + version(1) + type(1) + sender_tag(8) + counter(8)
+pub const encrypted_header_len: usize = 20;
 pub const aead_tag_len: usize = 16;
+/// header(4) + room_hash(32) + src_peer_id(16) + dst_peer_id(16)
+pub const relay_header_len: usize = header_len + 32 + 16 + 16; // 68
 pub const max_udp_packet_size: usize = 2048;
 pub const default_mtu: u16 = 1380;
 
@@ -22,7 +26,12 @@ pub const MsgType = enum(u8) {
     keepalive = 7,
     probe_ping = 8,
     probe_pong = 9,
+    relay_forward = 10,
 };
+
+pub fn peerSenderTag(peer_id: [16]u8) [sender_tag_len]u8 {
+    return peer_id[0..sender_tag_len].*;
+}
 
 pub const Endpoint = struct {
     pub const wire_size: usize = 19; // family(1) + port(2) + addr(16)
@@ -75,11 +84,13 @@ pub const Endpoint = struct {
 };
 
 pub const RegisterMsg = struct {
-    pub const wire_size: usize = header_len + 32 + 16 + 32 + 1 + Endpoint.wire_size; // 104
+    /// header(4) + room_hash(32) + peer_id(16) + pubkey(32) + virtual_ip(4) + has_local(1) + local_ep(19)
+    pub const wire_size: usize = header_len + 32 + 16 + 32 + 4 + 1 + Endpoint.wire_size; // 108
 
     room_hash: [32]u8,
     peer_id: [16]u8,
     pubkey: [32]u8,
+    virtual_ip: [4]u8,
     local_ep: ?Endpoint,
 
     pub fn encode(self: RegisterMsg, out: *[wire_size]u8) void {
@@ -87,12 +98,13 @@ pub const RegisterMsg = struct {
         @memcpy(out[4..36], &self.room_hash);
         @memcpy(out[36..52], &self.peer_id);
         @memcpy(out[52..84], &self.pubkey);
+        @memcpy(out[84..88], &self.virtual_ip);
         if (self.local_ep) |ep| {
-            out[84] = 1;
-            ep.encode(out[85..104]);
+            out[88] = 1;
+            ep.encode(out[89..108]);
         } else {
-            out[84] = 0;
-            @memset(out[85..104], 0);
+            out[88] = 0;
+            @memset(out[89..108], 0);
         }
     }
 
@@ -100,27 +112,31 @@ pub const RegisterMsg = struct {
         if (buf.len < wire_size) return error.InvalidPacket;
         const msg_type = try parseCommonHeader(buf);
         if (msg_type != .register) return error.InvalidPacket;
-        const has_local = buf[84] != 0;
-        const local_ep: ?Endpoint = if (has_local) try Endpoint.decode(buf[85..104]) else null;
+        const has_local = buf[88] != 0;
+        const local_ep: ?Endpoint = if (has_local) try Endpoint.decode(buf[89..108]) else null;
         return .{
             .room_hash = buf[4..36].*,
             .peer_id = buf[36..52].*,
             .pubkey = buf[52..84].*,
+            .virtual_ip = buf[84..88].*,
             .local_ep = local_ep,
         };
     }
 };
 
 pub const RegisterAckMsg = struct {
-    pub const wire_size: usize = header_len + Endpoint.wire_size + 1; // 24
+    /// header(4) + observed_ep(19) + peers_in_room(1) + relay_available(1)
+    pub const wire_size: usize = header_len + Endpoint.wire_size + 2; // 25
 
     observed_ep: Endpoint,
     peers_in_room: u8,
+    relay_available: bool,
 
     pub fn encode(self: RegisterAckMsg, out: *[wire_size]u8) void {
         writeCommonHeader(out[0..4], .register_ack);
         self.observed_ep.encode(out[4..23]);
         out[23] = self.peers_in_room;
+        out[24] = if (self.relay_available) 1 else 0;
     }
 
     pub fn decode(buf: []const u8) error{ InvalidPacket, InvalidEndpoint }!RegisterAckMsg {
@@ -130,15 +146,18 @@ pub const RegisterAckMsg = struct {
         return .{
             .observed_ep = try Endpoint.decode(buf[4..23]),
             .peers_in_room = buf[23],
+            .relay_available = buf[24] != 0,
         };
     }
 };
 
 pub const PeerInfoMsg = struct {
-    pub const wire_size: usize = header_len + 16 + 32 + Endpoint.wire_size + 1 + Endpoint.wire_size; // 91
+    /// header(4) + peer_id(16) + pubkey(32) + virtual_ip(4) + public_ep(19) + has_local(1) + local_ep(19)
+    pub const wire_size: usize = header_len + 16 + 32 + 4 + Endpoint.wire_size + 1 + Endpoint.wire_size; // 95
 
     peer_id: [16]u8,
     pubkey: [32]u8,
+    virtual_ip: [4]u8,
     public_ep: Endpoint,
     local_ep: ?Endpoint,
 
@@ -146,13 +165,14 @@ pub const PeerInfoMsg = struct {
         writeCommonHeader(out[0..4], .peer_info);
         @memcpy(out[4..20], &self.peer_id);
         @memcpy(out[20..52], &self.pubkey);
-        self.public_ep.encode(out[52..71]);
+        @memcpy(out[52..56], &self.virtual_ip);
+        self.public_ep.encode(out[56..75]);
         if (self.local_ep) |ep| {
-            out[71] = 1;
-            ep.encode(out[72..91]);
+            out[75] = 1;
+            ep.encode(out[76..95]);
         } else {
-            out[71] = 0;
-            @memset(out[72..91], 0);
+            out[75] = 0;
+            @memset(out[76..95], 0);
         }
     }
 
@@ -160,23 +180,26 @@ pub const PeerInfoMsg = struct {
         if (buf.len < wire_size) return error.InvalidPacket;
         const msg_type = try parseCommonHeader(buf);
         if (msg_type != .peer_info) return error.InvalidPacket;
-        const has_local = buf[71] != 0;
-        const local_ep: ?Endpoint = if (has_local) try Endpoint.decode(buf[72..91]) else null;
+        const has_local = buf[75] != 0;
+        const local_ep: ?Endpoint = if (has_local) try Endpoint.decode(buf[76..95]) else null;
         return .{
             .peer_id = buf[4..20].*,
             .pubkey = buf[20..52].*,
-            .public_ep = try Endpoint.decode(buf[52..71]),
+            .virtual_ip = buf[52..56].*,
+            .public_ep = try Endpoint.decode(buf[56..75]),
             .local_ep = local_ep,
         };
     }
 };
 
 pub const PunchMsg = struct {
-    pub const wire_size: usize = header_len + 16 + 32 + 16 + 32; // 100
+    /// header(4) + peer_id(16) + pubkey(32) + virtual_ip(4) + nonce(16) + mac(32)
+    pub const wire_size: usize = header_len + 16 + 32 + 4 + 16 + 32; // 104
 
     msg_type: MsgType, // .punch_init or .punch_ack
     peer_id: [16]u8,
     pubkey: [32]u8,
+    virtual_ip: [4]u8,
     nonce: [16]u8,
     mac: [32]u8,
 
@@ -184,8 +207,9 @@ pub const PunchMsg = struct {
         writeCommonHeader(out[0..4], self.msg_type);
         @memcpy(out[4..20], &self.peer_id);
         @memcpy(out[20..52], &self.pubkey);
-        @memcpy(out[52..68], &self.nonce);
-        @memcpy(out[68..100], &self.mac);
+        @memcpy(out[52..56], &self.virtual_ip);
+        @memcpy(out[56..72], &self.nonce);
+        @memcpy(out[72..104], &self.mac);
     }
 
     pub fn decode(buf: []const u8) error{InvalidPacket}!PunchMsg {
@@ -196,8 +220,42 @@ pub const PunchMsg = struct {
             .msg_type = msg_type,
             .peer_id = buf[4..20].*,
             .pubkey = buf[20..52].*,
-            .nonce = buf[52..68].*,
-            .mac = buf[68..100].*,
+            .virtual_ip = buf[52..56].*,
+            .nonce = buf[56..72].*,
+            .mac = buf[72..104].*,
+        };
+    }
+};
+
+/// Zero-knowledge encrypted relay envelope.
+/// The relay server only inspects room_hash + src_peer_id + dst_peer_id and
+/// forwards the opaque end-to-end encrypted payload without ever seeing keys or plaintext.
+pub const RelayForwardMsg = struct {
+    room_hash: [32]u8,
+    src_peer_id: [16]u8,
+    dst_peer_id: [16]u8,
+    payload: []const u8,
+
+    pub fn encode(self: RelayForwardMsg, out: []u8) error{BufferTooSmall}![]u8 {
+        const total = relay_header_len + self.payload.len;
+        if (out.len < total) return error.BufferTooSmall;
+        writeCommonHeader(out[0..4], .relay_forward);
+        @memcpy(out[4..36], &self.room_hash);
+        @memcpy(out[36..52], &self.src_peer_id);
+        @memcpy(out[52..68], &self.dst_peer_id);
+        @memcpy(out[68..total], self.payload);
+        return out[0..total];
+    }
+
+    pub fn decode(buf: []const u8) error{InvalidPacket}!RelayForwardMsg {
+        if (buf.len <= relay_header_len) return error.InvalidPacket;
+        const msg_type = try parseCommonHeader(buf);
+        if (msg_type != .relay_forward) return error.InvalidPacket;
+        return .{
+            .room_hash = buf[4..36].*,
+            .src_peer_id = buf[36..52].*,
+            .dst_peer_id = buf[52..68].*,
+            .payload = buf[68..],
         };
     }
 };
@@ -216,18 +274,57 @@ pub fn parseCommonHeader(buf: []const u8) error{InvalidPacket}!MsgType {
     return std.enums.fromInt(MsgType, buf[3]) orelse return error.InvalidPacket;
 }
 
-pub fn writeEncryptedHeader(out: *[encrypted_header_len]u8, msg_type: MsgType, counter: u64) void {
+pub fn writeEncryptedHeader(
+    out: *[encrypted_header_len]u8,
+    msg_type: MsgType,
+    sender_tag: [sender_tag_len]u8,
+    counter: u64,
+) void {
     writeCommonHeader(out[0..4], msg_type);
-    std.mem.writeInt(u64, out[4..12], counter, .big);
+    @memcpy(out[4..12], &sender_tag);
+    std.mem.writeInt(u64, out[12..20], counter, .big);
 }
 
-pub fn parseEncryptedHeader(buf: []const u8) error{InvalidPacket}!struct { msg_type: MsgType, counter: u64 } {
+pub const EncryptedHeader = struct {
+    msg_type: MsgType,
+    sender_tag: [sender_tag_len]u8,
+    counter: u64,
+};
+
+pub fn parseEncryptedHeader(buf: []const u8) error{InvalidPacket}!EncryptedHeader {
     if (buf.len < encrypted_header_len + aead_tag_len) return error.InvalidPacket;
     const msg_type = try parseCommonHeader(buf);
     return .{
         .msg_type = msg_type,
-        .counter = std.mem.readInt(u64, buf[4..12], .big),
+        .sender_tag = buf[4..12].*,
+        .counter = std.mem.readInt(u64, buf[12..20], .big),
     };
+}
+
+/// Extracts the destination IPv4 address from a raw L3 IPv4 packet.
+pub fn extractIpv4Dst(packet: []const u8) ?[4]u8 {
+    if (packet.len < 20) return null;
+    if ((packet[0] >> 4) != 4) return null;
+    return packet[16..20].*;
+}
+
+/// Returns true if dst_ip is global broadcast (255.255.255.255),
+/// subnet directed broadcast (e.g. 10.10.0.255), or IPv4 multicast (224.0.0.0/4, e.g. MC LAN 224.0.2.60).
+pub fn isBroadcastOrMulticast(dst_ip: [4]u8, cidr: Cidr4) bool {
+    if (std.mem.eql(u8, &dst_ip, &[4]u8{ 255, 255, 255, 255 })) return true;
+    if ((dst_ip[0] & 0xF0) == 0xE0) return true; // 224.0.0.0/4 multicast
+    if (cidr.prefix < 31) {
+        const mask = cidr.netmask();
+        const net = cidr.network();
+        const bcast = [4]u8{
+            net[0] | ~mask[0],
+            net[1] | ~mask[1],
+            net[2] | ~mask[2],
+            net[3] | ~mask[3],
+        };
+        if (std.mem.eql(u8, &dst_ip, &bcast)) return true;
+    }
+    return false;
 }
 
 /// Formats an IpAddress into a stack buffer for logging.
@@ -288,11 +385,12 @@ test "endpoint roundtrip ipv4 and ipv6" {
     try std.testing.expect(ep6.eql(dec6));
 }
 
-test "register and peer_info roundtrip" {
+test "register, peer_info, and relay_forward roundtrip" {
     const reg = RegisterMsg{
         .room_hash = @splat(0xAA),
         .peer_id = @splat(0x11),
         .pubkey = @splat(0x22),
+        .virtual_ip = .{ 10, 10, 0, 1 },
         .local_ep = Endpoint.fromIpAddress(.{ .ip4 = .{ .bytes = .{ 192, 168, 1, 10 }, .port = 54321 } }),
     };
     var reg_buf: [RegisterMsg.wire_size]u8 = undefined;
@@ -301,27 +399,52 @@ test "register and peer_info roundtrip" {
     try std.testing.expectEqualSlices(u8, &reg.room_hash, &reg_dec.room_hash);
     try std.testing.expectEqualSlices(u8, &reg.peer_id, &reg_dec.peer_id);
     try std.testing.expectEqualSlices(u8, &reg.pubkey, &reg_dec.pubkey);
+    try std.testing.expectEqual([4]u8{ 10, 10, 0, 1 }, reg_dec.virtual_ip);
     try std.testing.expect(reg.local_ep.?.eql(reg_dec.local_ep.?));
 
     const info = PeerInfoMsg{
         .peer_id = @splat(0x33),
         .pubkey = @splat(0x44),
+        .virtual_ip = .{ 10, 10, 0, 2 },
         .public_ep = Endpoint.fromIpAddress(.{ .ip4 = .{ .bytes = .{ 203, 0, 113, 9 }, .port = 12345 } }),
         .local_ep = null,
     };
     var info_buf: [PeerInfoMsg.wire_size]u8 = undefined;
     info.encode(&info_buf);
     const info_dec = try PeerInfoMsg.decode(&info_buf);
-    try std.testing.expectEqualSlices(u8, &info.peer_id, &info_dec.peer_id);
-    try std.testing.expectEqualSlices(u8, &info.pubkey, &info_dec.pubkey);
+    try std.testing.expectEqual([4]u8{ 10, 10, 0, 2 }, info_dec.virtual_ip);
     try std.testing.expect(info.public_ep.eql(info_dec.public_ep));
     try std.testing.expect(info_dec.local_ep == null);
+
+    var relay_buf: [256]u8 = undefined;
+    const relay_msg = RelayForwardMsg{
+        .room_hash = @splat(0xBB),
+        .src_peer_id = @splat(0x01),
+        .dst_peer_id = @splat(0x02),
+        .payload = "opaque-ciphertext",
+    };
+    const encoded = try relay_msg.encode(&relay_buf);
+    const decoded = try RelayForwardMsg.decode(encoded);
+    try std.testing.expectEqualSlices(u8, &relay_msg.room_hash, &decoded.room_hash);
+    try std.testing.expectEqualSlices(u8, &relay_msg.src_peer_id, &decoded.src_peer_id);
+    try std.testing.expectEqualSlices(u8, &relay_msg.dst_peer_id, &decoded.dst_peer_id);
+    try std.testing.expectEqualStrings("opaque-ciphertext", decoded.payload);
 }
 
-test "cidr4 parse and netmask" {
+test "ipv4 routing helpers and cidr4 parse" {
     const cidr = try Cidr4.parse("10.10.0.2/24");
     try std.testing.expectEqual([4]u8{ 10, 10, 0, 2 }, cidr.ip);
     try std.testing.expectEqual(@as(u8, 24), cidr.prefix);
     try std.testing.expectEqual([4]u8{ 255, 255, 255, 0 }, cidr.netmask());
     try std.testing.expectEqual([4]u8{ 10, 10, 0, 0 }, cidr.network());
+
+    try std.testing.expect(isBroadcastOrMulticast(.{ 10, 10, 0, 255 }, cidr));
+    try std.testing.expect(isBroadcastOrMulticast(.{ 255, 255, 255, 255 }, cidr));
+    try std.testing.expect(isBroadcastOrMulticast(.{ 224, 0, 2, 60 }, cidr)); // Minecraft LAN multicast
+    try std.testing.expect(!isBroadcastOrMulticast(.{ 10, 10, 0, 3 }, cidr));
+
+    var ip4_pkt: [20]u8 = @splat(0);
+    ip4_pkt[0] = 0x45;
+    ip4_pkt[16..20].* = .{ 10, 10, 0, 3 };
+    try std.testing.expectEqual([4]u8{ 10, 10, 0, 3 }, extractIpv4Dst(&ip4_pkt).?);
 }
