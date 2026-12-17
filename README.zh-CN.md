@@ -54,15 +54,24 @@
 
 ## 安装
 
-### 直接下载预编译 Release
+### 桌面图形客户端与原生安装器（GPUI，推荐）
+
+内置纯 Rust **GPUI** 原生 GPU 渲染客户端（零 Electron / 零 WebView），支持**系统托盘、关闭窗口后台常驻、开机自启**、一键配置房间与导出/导入 `ckck.toml`：
+
+| 系统 | 安装方式 | Release 文件 | 说明 |
+| :--- | :--- | :--- | :--- |
+| **macOS** (`arm64`) | 拖拽安装 / 安装向导 | `ClickClick-v0.3.0-macos-arm64.dmg` / `.pkg` | 内置 `ClickClick.app` + `ckck` 核心，`.pkg` 自动配置 `/usr/local/bin/ckck` |
+| **Windows** (`x64`) | NSIS 图形安装向导 | `ClickClick-Setup-v0.3.0-windows-x64.exe` | **支持自定义安装路径**，内置 `ClickClick.exe` + `ckck.exe` + `wintun.dll` + 桌面快捷方式 + PATH |
+
+### 命令行单文件版本（CLI）
 
 前往 [GitHub Releases](https://github.com/kregonia/clickclick/releases) 下载对应平台的单文件压缩包：
 
 | 系统 | 架构 | Release 文件 |
 | :--- | :--- | :--- |
-| macOS | Apple Silicon (`arm64`) | `ckck-v0.2.0-macos-arm64.tar.gz` |
-| Linux | x86_64 (`amd64`，musl 静态编译) | `ckck-v0.2.0-linux-amd64.tar.gz` |
-| Windows | x86_64 (`amd64`) | `ckck-v0.2.0-windows-amd64.zip` |
+| macOS | Apple Silicon (`arm64`) | `ckck-v0.3.0-macos-arm64.tar.gz` |
+| Linux | x86_64 (`amd64`，musl 静态编译) | `ckck-v0.3.0-linux-amd64.tar.gz` |
+| Windows | x86_64 (`amd64`) | `ckck-v0.3.0-windows-amd64.zip` |
 
 解压后检查版本：
 

@@ -2,5 +2,7 @@
 zig-out/
 zig-out-*/
 dist/
+gui/target/
+installer/windows/wintun/
 .DS_Store
 *.log

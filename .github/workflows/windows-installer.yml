@@ -1,0 +1,86 @@
+name: Build Windows GPUI Installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.3.0)"
+        required: true
+        default: "v0.3.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Locate Windows SDK fxc.exe for GPUI release shaders
+        shell: pwsh
+        run: |
+          $fxc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $fxc) {
+            throw "fxc.exe not found in Windows Kits 10"
+          }
+          Write-Host "Found fxc.exe at: $($fxc.FullName)"
+          "GPUI_FXC_PATH=$($fxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build ClickClick GPUI Windows release binary
+        working-directory: gui
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Download ckck.exe from GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ver = "${{ inputs.tag }}".TrimStart('v')
+          $dest = "dist\v$ver\windows-amd64\bin"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          gh release download "${{ inputs.tag }}" -p "ckck-v$ver-windows-amd64.zip" -D "$env:TEMP"
+          Expand-Archive -Path "$env:TEMP\ckck-v$ver-windows-amd64.zip" -DestinationPath "$env:TEMP\ckck-win" -Force
+          $ckck = Get-ChildItem "$env:TEMP\ckck-win" -Recurse -Filter "ckck.exe" | Select-Object -First 1
+          Copy-Item $ckck.FullName "$dest\ckck.exe" -Force
+          & "$dest\ckck.exe" --version
+
+      - name: Download Wintun 0.14.1
+        shell: pwsh
+        run: |
+          $wintunDir = "installer\windows\wintun"
+          New-Item -ItemType Directory -Force -Path $wintunDir | Out-Null
+          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile "$env:TEMP\wintun.zip"
+          Expand-Archive -Path "$env:TEMP\wintun.zip" -DestinationPath "$env:TEMP\wintun-ext" -Force
+          Copy-Item "$env:TEMP\wintun-ext\wintun\bin\amd64\wintun.dll" "$wintunDir\wintun.dll" -Force
+          Copy-Item "$env:TEMP\wintun-ext\wintun\LICENSE.txt" "$wintunDir\LICENSE.txt" -Force
+
+      - name: Build NSIS Windows custom-path installer
+        shell: pwsh
+        run: |
+          $ver = "${{ inputs.tag }}".TrimStart('v')
+          $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          if (-not (Test-Path $makensis)) {
+            choco install nsis -y
+          }
+          Push-Location installer\windows
+          & $makensis "-DVERSION=$ver" "clickclick.nsi"
+          Pop-Location
+          Get-Item "dist\v$ver\ClickClick-Setup-v$ver-windows-x64.exe" | Format-List Name, Length
+
+      - name: Upload Windows installer to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ver = "${{ inputs.tag }}".TrimStart('v')
+          $setup = "dist\v$ver\ClickClick-Setup-v$ver-windows-x64.exe"
+          gh release upload "${{ inputs.tag }}" $setup --clobber

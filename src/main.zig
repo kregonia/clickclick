@@ -5,7 +5,7 @@ const IpAddress = Io.net.IpAddress;
 const HostName = Io.net.HostName;
 const clickclick = @import("clickclick");
 
-const version_str = "0.2.0";
+const version_str = "0.3.0";
 
 var g_stop: std.atomic.Value(bool) = .init(false);
 

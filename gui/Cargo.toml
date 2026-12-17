@@ -1,0 +1,25 @@
+[package]
+name = "clickclick-gui"
+version = "0.3.0"
+edition = "2021"
+description = "ClickClick (ckck) native GPUI desktop client for P2P virtual LAN gaming"
+license = "MIT"
+
+[[bin]]
+name = "ClickClick"
+path = "src/main.rs"
+
+[dependencies]
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"] }
+tray-icon = { version = "0.21", default-features = false }
+png = "0.17"
+smol = "2"
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

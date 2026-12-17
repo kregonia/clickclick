@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#DCEEFF"/>
+      <stop offset="52%" stop-color="#FFE3EE"/>
+      <stop offset="100%" stop-color="#D6F5E6"/>
+    </linearGradient>
+    <linearGradient id="nodeA" x1="12" y1="20" x2="28" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5AA5EC"/>
+      <stop offset="100%" stop-color="#357CC2"/>
+    </linearGradient>
+    <linearGradient id="nodeB" x1="36" y1="20" x2="52" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E583AB"/>
+      <stop offset="100%" stop-color="#C95B86"/>
+    </linearGradient>
+    <linearGradient id="link" x1="22" y1="32" x2="42" y2="32" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#357CC2"/>
+      <stop offset="50%" stop-color="#2B8A67"/>
+      <stop offset="100%" stop-color="#C95B86"/>
+    </linearGradient>
+  </defs>
+  <rect x="3" y="3" width="58" height="58" rx="18" fill="url(#bg)" stroke="#FFFFFF" stroke-opacity="0.85" stroke-width="2"/>
+  <path d="M22 26C26 20 38 20 42 26" stroke="#2B8A67" stroke-width="3" stroke-linecap="round" stroke-dasharray="3 4"/>
+  <path d="M22 38C26 44 38 44 42 38" stroke="#2B8A67" stroke-width="3" stroke-linecap="round"/>
+  <line x1="25" y1="32" x2="39" y2="32" stroke="url(#link)" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="20" cy="32" r="9" fill="url(#nodeA)"/>
+  <circle cx="44" cy="32" r="9" fill="url(#nodeB)"/>
+  <circle cx="20" cy="32" r="3.4" fill="#FFFFFF"/>
+  <circle cx="44" cy="32" r="3.4" fill="#FFFFFF"/>
+</svg>
