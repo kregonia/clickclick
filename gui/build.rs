@@ -54,7 +54,7 @@ fn embed_windows_resources() {
 
 const WINDOWS_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="0.3.0.0" processorArchitecture="*" name="shop.kregonia.clickclick" type="win32"/>
+  <assemblyIdentity version="0.4.0.0" processorArchitecture="*" name="shop.kregonia.clickclick" type="win32"/>
   <description>ClickClick P2P Virtual LAN</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>

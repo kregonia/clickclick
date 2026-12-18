@@ -6,7 +6,7 @@ Unicode true
 !include "x64.nsh"
 
 !ifndef VERSION
-  !define VERSION "0.3.0"
+  !define VERSION "0.4.0"
 !endif
 !ifndef GUI_EXE
   !define GUI_EXE "..\..\gui\target\x86_64-pc-windows-msvc\release\ClickClick.exe"

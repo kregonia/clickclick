@@ -1,6 +1,6 @@
 .{
     .name = .clickclick,
-    .version = "0.3.0",
+    .version = "0.4.0",
     .fingerprint = 0x81082f958a79d32,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},

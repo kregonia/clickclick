@@ -53,12 +53,12 @@ Peer A (10.10.0.1)               Public Signal Node (Bootstrap Only)          Pe
 
 ### Native Desktop GUI & Installers (GPUI, Recommended)
 
-Lightweight native **GPUI** desktop client (no Electron, no WebView) with **system tray, background running, launch at login**, live Mesh peer status, and `ckck.toml` import/export:
+Lightweight native **GPUI** desktop client (no Electron, no WebView) with **dynamic status-badged system tray, background running, launch at login, single-instance protection, one-click `ckck://` room invite codes (auto next-IP assignment), multi-room profiles, network diagnostics**, and `ckck.toml` import/export:
 
 | Platform | Installer | Asset | Notes |
 | :--- | :--- | :--- | :--- |
-| **macOS** (`arm64`) | Drag-and-drop DMG / PKG Wizard | `ClickClick-v0.3.0-macos-arm64.dmg` / `.pkg` | Bundles `ClickClick.app` + `ckck`; `.pkg` symlinks `/usr/local/bin/ckck` |
-| **Windows** (`x64`) | NSIS Setup Wizard | `ClickClick-Setup-v0.3.0-windows-x64.exe` | **Customizable install directory**, bundles `ClickClick.exe` + `ckck.exe` + `wintun.dll` + optional PATH |
+| **macOS** (`arm64`) | Drag-and-drop DMG / PKG Wizard | `ClickClick-v0.4.0-macos-arm64.dmg` / `.pkg` | Bundles `ClickClick.app` + `ckck`; `.pkg` symlinks `/usr/local/bin/ckck` |
+| **Windows** (`x64`) | NSIS Setup Wizard | `ClickClick-Setup-v0.4.0-windows-x64.exe` | **Customizable install directory**, bundles `ClickClick.exe` + `ckck.exe` + `wintun.dll` + optional PATH |
 
 ### Standalone CLI Archives
 
@@ -66,9 +66,9 @@ Download the archive for your platform from the [GitHub Releases](https://github
 
 | Platform | Architecture | Asset |
 | :--- | :--- | :--- |
-| macOS | Apple Silicon (`arm64`) | `ckck-v0.3.0-macos-arm64.tar.gz` |
-| Linux | x86_64 (`amd64`, static musl) | `ckck-v0.3.0-linux-amd64.tar.gz` |
-| Windows | x86_64 (`amd64`) | `ckck-v0.3.0-windows-amd64.zip` |
+| macOS | Apple Silicon (`arm64`) | `ckck-v0.4.0-macos-arm64.tar.gz` |
+| Linux | x86_64 (`amd64`, static musl) | `ckck-v0.4.0-linux-amd64.tar.gz` |
+| Windows | x86_64 (`amd64`) | `ckck-v0.4.0-windows-amd64.zip` |
 
 Verify installation:
 

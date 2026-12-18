@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-0.3.0}"
+VERSION="${1:-0.4.0}"
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 OUT_DIR="$ROOT_DIR/dist/v${VERSION}"
 STAGE_DIR="$OUT_DIR/macos-stage"

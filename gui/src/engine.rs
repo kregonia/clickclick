@@ -1,4 +1,4 @@
-//! ClickClick (ckck) 后台进程与日志状态解析引擎（零 WebView/Tauri 依赖）。
+//! ClickClick (ckck) 后台进程、状态解析与一键环境自检引擎（零 WebView 依赖）。
 use crate::config::{app_config_dir, save_persisted_config, GuiConfig};
 use std::collections::BTreeMap;
 #[cfg(target_os = "macos")]
@@ -6,6 +6,7 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 #[cfg(target_os = "macos")]
 use std::io::{Read, Seek, SeekFrom};
+use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
@@ -13,7 +14,7 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -29,12 +30,27 @@ pub struct PeerStatus {
     pub rtt_ms: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagLevel {
+    Ok,
+    Warn,
+    Fail,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiagItem {
+    pub label: &'static str,
+    pub level: DiagLevel,
+    pub detail: String,
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct RuntimeSnapshot {
     pub running: bool,
     pub phase: String, // "idle" | "connecting" | "relay" | "direct" | "signal" | "error"
     pub mode: String,
+    pub uptime_secs: u64,
     pub observed_addr: String,
     pub relay_available: bool,
     pub peers: Vec<PeerStatus>,
@@ -51,6 +67,7 @@ struct SharedRuntime {
     running: bool,
     phase: String,
     mode: String,
+    started_at: Option<Instant>,
     observed_addr: String,
     relay_available: bool,
     peers: BTreeMap<String, PeerStatus>,
@@ -76,6 +93,7 @@ impl SharedRuntime {
             running: false,
             phase: "idle".to_string(),
             mode: "up".to_string(),
+            started_at: None,
             observed_addr: String::new(),
             relay_available: false,
             peers: BTreeMap::new(),
@@ -119,16 +137,25 @@ impl Engine {
 
     pub fn snapshot(&self) -> RuntimeSnapshot {
         let rt = self.runtime.lock().unwrap();
+        let uptime_secs = if rt.running {
+            rt.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0)
+        } else {
+            0
+        };
         RuntimeSnapshot {
             running: rt.running,
             phase: rt.phase.clone(),
             mode: rt.mode.clone(),
+            uptime_secs,
             observed_addr: rt.observed_addr.clone(),
             relay_available: rt.relay_available,
             peers: rt.peers.values().cloned().collect(),
             logs: rt.logs.clone(),
             last_error: rt.last_error.clone(),
-            ckck_path: rt.ckck_cached.as_ref().map(|p| p.to_string_lossy().to_string()),
+            ckck_path: rt
+                .ckck_cached
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string()),
             ckck_version: rt.ckck_version.clone(),
             wintun_ready: rt.wintun_ready,
             config_path: app_config_dir()
@@ -137,6 +164,138 @@ impl Engine {
                 .to_string(),
             platform: std::env::consts::OS,
         }
+    }
+
+    pub fn run_diagnostics(&self, cfg: &GuiConfig) -> Vec<DiagItem> {
+        let mut items = Vec::new();
+
+        // 1. ckck core binary
+        let ckck = find_ckck_binary();
+        match &ckck {
+            Some(p) => {
+                let ver = query_ckck_version(p);
+                items.push(DiagItem {
+                    label: "ckck 核心",
+                    level: DiagLevel::Ok,
+                    detail: format!("{ver} ({})", p.display()),
+                });
+            }
+            None => {
+                items.push(DiagItem {
+                    label: "ckck 核心",
+                    level: DiagLevel::Fail,
+                    detail: "未找到 ckck 二进制，请重新通过安装器安装 ClickClick".to_string(),
+                });
+            }
+        }
+
+        // 2. Virtual NIC driver
+        if cfg!(target_os = "windows") {
+            let ok = check_wintun_ready(&ckck);
+            items.push(DiagItem {
+                label: "Wintun 网卡驱动",
+                level: if ok { DiagLevel::Ok } else { DiagLevel::Fail },
+                detail: if ok {
+                    "wintun.dll 已就绪".to_string()
+                } else {
+                    "缺少 wintun.dll，请使用 Windows 安装器重新安装".to_string()
+                },
+            });
+        } else if cfg!(target_os = "macos") {
+            items.push(DiagItem {
+                label: "macOS utun 内核",
+                level: DiagLevel::Ok,
+                detail: "原生内核 utun 支持（启动组网时将请求管理员授权）".to_string(),
+            });
+        } else {
+            let has_tun = Path::new("/dev/net/tun").exists();
+            items.push(DiagItem {
+                label: "Linux TUN 设备",
+                level: if has_tun {
+                    DiagLevel::Ok
+                } else {
+                    DiagLevel::Warn
+                },
+                detail: if has_tun {
+                    "/dev/net/tun 已就绪".to_string()
+                } else {
+                    "未检测到 /dev/net/tun".to_string()
+                },
+            });
+        }
+
+        // 3. Virtual IP & Secret check
+        let valid_ip = is_valid_ipv4_cidr(&cfg.ip);
+        items.push(DiagItem {
+            label: "虚拟 IP / 密钥",
+            level: if !valid_ip || cfg.secret.trim().is_empty() {
+                DiagLevel::Fail
+            } else if cfg.secret.trim().len() < 16 {
+                DiagLevel::Warn
+            } else {
+                DiagLevel::Ok
+            },
+            detail: if !valid_ip {
+                format!("虚拟 IP 格式无效：{}（应如 10.10.0.1/24）", cfg.ip)
+            } else if cfg.secret.trim().is_empty() {
+                "尚未设置共享密钥（Secret），请前往配置页点击「随机生成」".to_string()
+            } else if cfg.secret.trim().len() < 16 {
+                format!("虚拟 IP {} 有效，但密钥偏短，建议生成 64 位随机密钥", cfg.ip)
+            } else {
+                format!("虚拟 IP {} · 密钥长度 {} 字符", cfg.ip, cfg.secret.trim().len())
+            },
+        });
+
+        // 4. Signal / Direct endpoint DNS resolution
+        if cfg.mode == "up" {
+            let target = if !cfg.signal.trim().is_empty() {
+                ("信令地址解析", cfg.signal.trim())
+            } else if !cfg.direct.trim().is_empty() {
+                ("直连地址解析", cfg.direct.trim())
+            } else {
+                ("信令地址解析", "")
+            };
+            if target.1.is_empty() {
+                items.push(DiagItem {
+                    label: target.0,
+                    level: DiagLevel::Fail,
+                    detail: "未填写 Signal 信令地址或 Direct 直连地址".to_string(),
+                });
+            } else {
+                let t0 = Instant::now();
+                match target.1.to_socket_addrs() {
+                    Ok(mut addrs) => {
+                        if let Some(first) = addrs.next() {
+                            items.push(DiagItem {
+                                label: target.0,
+                                level: DiagLevel::Ok,
+                                detail: format!(
+                                    "{} -> {} ({}ms)",
+                                    target.1,
+                                    first,
+                                    t0.elapsed().as_millis()
+                                ),
+                            });
+                        } else {
+                            items.push(DiagItem {
+                                label: target.0,
+                                level: DiagLevel::Fail,
+                                detail: format!("无法解析 {}", target.1),
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        items.push(DiagItem {
+                            label: target.0,
+                            level: DiagLevel::Fail,
+                            detail: format!("解析 {} 失败: {e}", target.1),
+                        });
+                    }
+                }
+            }
+        }
+
+        items
     }
 
     pub fn clear_logs(&self) {
@@ -154,11 +313,14 @@ impl Engine {
     }
 
     pub fn stop(&self) {
+        let was_running = self.is_running();
         stop_running_internal(&self.runtime);
-        if let Ok(mut rt) = self.runtime.lock() {
-            rt.logs.push("[gui] 已断开虚拟局域网连接".to_string());
+        if was_running {
+            if let Ok(mut rt) = self.runtime.lock() {
+                rt.logs.push("[gui] 已断开虚拟局域网连接".to_string());
+            }
+            self.bump();
         }
-        self.bump();
     }
 
     pub fn generate_secret(&self) -> String {
@@ -197,6 +359,9 @@ impl Engine {
             if cfg.secret.trim().is_empty() {
                 return Err("请先填写或生成共享密钥（Secret）".to_string());
             }
+            if !is_valid_ipv4_cidr(&cfg.ip) {
+                return Err(format!("本机虚拟 IP 格式无效：{}（示例 10.10.0.1/24）", cfg.ip));
+            }
             if cfg.signal.trim().is_empty() && cfg.direct.trim().is_empty() {
                 return Err("请至少填写公网信令地址（Signal）或对端直连地址（Direct）".to_string());
             }
@@ -210,6 +375,7 @@ impl Engine {
             let mut rt = self.runtime.lock().unwrap();
             rt.running = true;
             rt.mode = cfg.mode.clone();
+            rt.started_at = Some(Instant::now());
             rt.phase = if cfg.mode == "signal" {
                 "signal".to_string()
             } else {
@@ -267,6 +433,7 @@ impl Engine {
                 };
                 if let Ok(mut rt) = self.runtime.lock() {
                     rt.running = false;
+                    rt.started_at = None;
                     rt.phase = "error".to_string();
                     rt.last_error = Some(final_err.clone());
                     rt.logs.push(format!("[gui] 授权失败: {final_err}"));
@@ -332,6 +499,7 @@ impl Engine {
                 let msg = format!("启动 ckck 进程失败: {e}");
                 if let Ok(mut rt) = self.runtime.lock() {
                     rt.running = false;
+                    rt.started_at = None;
                     rt.phase = "error".to_string();
                     rt.last_error = Some(msg.clone());
                 }
@@ -389,6 +557,7 @@ impl Engine {
                     if let Ok(mut rt) = runtime_arc.lock() {
                         if rt.running {
                             rt.running = false;
+                            rt.started_at = None;
                             if rt.phase != "error" {
                                 rt.phase = "idle".to_string();
                             }
@@ -406,6 +575,28 @@ impl Engine {
         self.bump();
         Ok(())
     }
+}
+
+pub fn format_uptime(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+pub fn is_valid_ipv4_cidr(cidr: &str) -> bool {
+    let trimmed = cidr.trim();
+    let (ip_str, mask_str) = match trimmed.split_once('/') {
+        Some((a, b)) => (a, b),
+        None => (trimmed, "24"),
+    };
+    let Ok(mask) = mask_str.parse::<u8>() else {
+        return false;
+    };
+    if mask == 0 || mask > 32 {
+        return false;
+    }
+    ip_str.parse::<std::net::Ipv4Addr>().is_ok()
 }
 
 enum PipeReader {
@@ -443,8 +634,17 @@ pub fn find_ckck_binary() -> Option<PathBuf> {
         };
         candidates.push(cwd.join("zig-out").join("bin").join(bin));
         candidates.push(cwd.join("..").join("zig-out").join("bin").join(bin));
-        candidates.push(cwd.join("..").join("dist").join("v0.3.0").join(plat).join("bin").join(bin));
-        candidates.push(cwd.join("dist").join("v0.3.0").join(plat).join("bin").join(bin));
+        for ver in ["v0.4.0", "v0.3.0"] {
+            candidates.push(
+                cwd.join("..")
+                    .join("dist")
+                    .join(ver)
+                    .join(plat)
+                    .join("bin")
+                    .join(bin),
+            );
+            candidates.push(cwd.join("dist").join(ver).join(plat).join("bin").join(bin));
+        }
     }
 
     candidates.push(PathBuf::from("/usr/local/bin/ckck"));
@@ -499,6 +699,7 @@ fn stop_running_internal(runtime: &Arc<Mutex<SharedRuntime>>) {
     let (child_opt, pid_file_opt, stop_sig_opt) = {
         let mut rt = runtime.lock().unwrap();
         rt.running = false;
+        rt.started_at = None;
         rt.phase = "idle".to_string();
         (
             rt.child.take(),
@@ -521,11 +722,20 @@ fn stop_running_internal(runtime: &Arc<Mutex<SharedRuntime>>) {
         if let Ok(pid_str) = fs::read_to_string(&pid_path) {
             let pid = pid_str.trim();
             if !pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit()) {
-                let script = format!(
-                    "do shell script \"kill -TERM {} 2>/dev/null || true\" with administrator privileges",
-                    pid
-                );
-                let _ = Command::new("osascript").args(["-e", &script]).output();
+                // Only prompt osascript if the privileged ckck process is still alive
+                let still_alive = Command::new("ps")
+                    .args(["-p", pid])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if still_alive {
+                    let script = format!(
+                        "do shell script \"kill -TERM {} 2>/dev/null || true\" with administrator privileges",
+                        pid
+                    );
+                    let _ = Command::new("osascript").args(["-e", &script]).output();
+                }
             }
         }
         let _ = fs::remove_file(&pid_path);
@@ -541,8 +751,8 @@ fn push_log_and_parse(rt: &mut SharedRuntime, line: String) {
         return;
     }
     rt.logs.push(trimmed.to_string());
-    if rt.logs.len() > 260 {
-        let drop_n = rt.logs.len() - 260;
+    if rt.logs.len() > 300 {
+        let drop_n = rt.logs.len() - 300;
         rt.logs.drain(0..drop_n);
     }
 
@@ -701,5 +911,14 @@ mod tests {
             rt.peers.get("10.10.0.2").unwrap().rtt_ms.as_deref(),
             Some("18.240ms")
         );
+    }
+
+    #[test]
+    fn validates_ipv4_cidr_and_uptime() {
+        assert!(is_valid_ipv4_cidr("10.10.0.1/24"));
+        assert!(is_valid_ipv4_cidr("10.10.0.2"));
+        assert!(!is_valid_ipv4_cidr("999.10.0.1/24"));
+        assert!(!is_valid_ipv4_cidr("10.10.0.1/33"));
+        assert_eq!(format_uptime(3661), "01:01:01");
     }
 }

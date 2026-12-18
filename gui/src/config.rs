@@ -79,6 +79,7 @@ impl ThemePref {
 pub struct GuiPrefs {
     pub auto_connect: bool,
     pub theme: ThemePref,
+    pub active_profile: String,
 }
 
 impl Default for GuiPrefs {
@@ -86,8 +87,28 @@ impl Default for GuiPrefs {
         Self {
             auto_connect: false,
             theme: ThemePref::System,
+            active_profile: "默认房间".to_string(),
         }
     }
+}
+
+/// 将虚拟 IP 的最后一段顺延一位，方便邀请好友时自动避开 IP 冲突（例如 `10.10.0.1/24` -> `10.10.0.2/24`）。
+pub fn suggest_next_ip(cidr: &str) -> String {
+    let trimmed = cidr.trim();
+    let (ip_part, mask_part) = trimmed.split_once('/').unwrap_or((trimmed, "24"));
+    let octets: Vec<&str> = ip_part.split('.').collect();
+    if octets.len() == 4 {
+        if let (Ok(a), Ok(b), Ok(c), Ok(d)) = (
+            octets[0].parse::<u8>(),
+            octets[1].parse::<u8>(),
+            octets[2].parse::<u8>(),
+            octets[3].parse::<u8>(),
+        ) {
+            let next_d = if d >= 253 { 2 } else { d.saturating_add(1) };
+            return format!("{a}.{b}.{c}.{next_d}/{mask_part}");
+        }
+    }
+    "10.10.0.2/24".to_string()
 }
 
 impl GuiConfig {
@@ -298,6 +319,9 @@ pub fn load_prefs() -> GuiPrefs {
                         }
                     }
                     "theme" => prefs.theme = ThemePref::from_str(val),
+                    "active_profile" if !val.trim().is_empty() => {
+                        prefs.active_profile = val.trim().to_string();
+                    }
                     _ => {}
                 }
             }
@@ -311,11 +335,74 @@ pub fn save_prefs(prefs: &GuiPrefs) -> Result<(), String> {
     fs::create_dir_all(&dir).map_err(|e| format!("创建配置目录失败: {}", e))?;
     let path = dir.join("gui-prefs.toml");
     let body = format!(
-        "# ClickClick GPUI 客户端偏好设置\nauto_connect = {}\ntheme = \"{}\"\n",
+        "# ClickClick GPUI 客户端偏好设置\nauto_connect = {}\ntheme = \"{}\"\nactive_profile = \"{}\"\n",
         prefs.auto_connect,
-        prefs.theme.as_str()
+        prefs.theme.as_str(),
+        escape_toml(&prefs.active_profile)
     );
     fs::write(&path, body).map_err(|e| format!("写入偏好失败: {}", e))
+}
+
+pub fn profiles_dir() -> PathBuf {
+    app_config_dir().join("profiles")
+}
+
+pub fn sanitize_profile_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .take(32)
+        .collect();
+    if cleaned.is_empty() {
+        "未命名房间".to_string()
+    } else {
+        cleaned
+    }
+}
+
+pub fn list_profiles() -> Vec<String> {
+    let dir = profiles_dir();
+    let mut names = Vec::new();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("toml") {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    if !stem.is_empty() {
+                        names.push(stem.to_string());
+                    }
+                }
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+pub fn save_profile(name: &str, cfg: &GuiConfig) -> Result<String, String> {
+    let safe = sanitize_profile_name(name);
+    let dir = profiles_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("创建方案目录失败: {e}"))?;
+    let path = dir.join(format!("{safe}.toml"));
+    fs::write(&path, cfg.to_toml()).map_err(|e| format!("保存方案失败: {e}"))?;
+    Ok(safe)
+}
+
+pub fn load_profile(name: &str) -> Result<GuiConfig, String> {
+    let safe = sanitize_profile_name(name);
+    let path = profiles_dir().join(format!("{safe}.toml"));
+    let content = fs::read_to_string(&path).map_err(|e| format!("读取方案失败: {e}"))?;
+    GuiConfig::from_toml(&content)
+}
+
+pub fn delete_profile(name: &str) -> Result<(), String> {
+    let safe = sanitize_profile_name(name);
+    let path = profiles_dir().join(format!("{safe}.toml"));
+    if path.exists() {
+        fs::remove_file(&path).map_err(|e| format!("删除方案失败: {e}"))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

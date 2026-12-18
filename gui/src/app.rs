@@ -1,17 +1,52 @@
 //! ClickClick 主界面（纯原生 GPUI，Material Design 3 浅蓝 × 樱花粉 × 薄荷绿）。
+//! 支持：一键房间邀请码（ckck://）、多房间方案切换、环境自检诊断、实时运行时长与全局快捷键。
 use crate::autostart;
-use crate::config::{save_persisted_config, save_prefs, GuiConfig, GuiPrefs, ThemePref};
+use crate::config::{
+    delete_profile, list_profiles, load_profile, save_persisted_config, save_prefs, save_profile,
+    GuiConfig, GuiPrefs, ThemePref,
+};
 use crate::design::*;
-use crate::engine::{Engine, RuntimeSnapshot};
+use crate::engine::{format_uptime, DiagItem, DiagLevel, Engine, RuntimeSnapshot};
 use crate::input::TextInput;
+use crate::invite::{decode_invite, encode_invite};
 use gpui::{
-    div, prelude::*, px, rgb, ClipboardItem, Context, Div, Entity, FontWeight, SharedString,
-    Window,
+    actions, div, prelude::*, px, rgb, App, ClipboardItem, Context, Div, Entity, FocusHandle,
+    FontWeight, KeyBinding, SharedString, Window,
 };
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
+
+actions!(
+    clickclick_app,
+    [
+        HideToTray,
+        SaveConfig,
+        CopyLocalIp,
+        NavOverview,
+        NavConfig,
+        NavGames,
+        NavLogs
+    ]
+);
+
+pub fn bindings(cx: &mut App) {
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    cx.bind_keys([
+        KeyBinding::new(&format!("{mod_key}-w"), HideToTray, None),
+        KeyBinding::new(&format!("{mod_key}-s"), SaveConfig, None),
+        KeyBinding::new(&format!("{mod_key}-shift-c"), CopyLocalIp, None),
+        KeyBinding::new(&format!("{mod_key}-1"), NavOverview, None),
+        KeyBinding::new(&format!("{mod_key}-2"), NavConfig, None),
+        KeyBinding::new(&format!("{mod_key}-3"), NavGames, None),
+        KeyBinding::new(&format!("{mod_key}-4"), NavLogs, None),
+    ]);
+}
 
 #[derive(Clone)]
 pub struct SharedAppState {
@@ -61,10 +96,13 @@ impl Page {
 
 pub struct ClickClickApp {
     shared: SharedAppState,
+    root_focus: FocusHandle,
     page: Page,
     snap: RuntimeSnapshot,
     last_rev: u64,
-    toast: Option<(String, bool)>, // (message, is_error)
+    toast: Option<(String, bool)>,
+    profiles: Vec<String>,
+    diagnostics: Option<Vec<DiagItem>>,
     // Form inputs
     in_room: Entity<TextInput>,
     in_secret: Entity<TextInput>,
@@ -86,6 +124,7 @@ impl ClickClickApp {
         let tp = shared.theme_pref.clone();
         let snap = shared.engine.snapshot();
         let last_rev = shared.engine.revision();
+        let profiles = list_profiles();
 
         let in_room = cx.new(|cx| {
             TextInput::new(
@@ -102,7 +141,7 @@ impl ClickClickApp {
             TextInput::new(
                 "in-secret",
                 cfg.secret.clone(),
-                "点击右侧生成 64 位共享密钥，或粘贴好友密钥",
+                "点击右侧生成 64 位共享密钥，或粘贴好友邀请码",
                 true,
                 true,
                 tp.clone(),
@@ -222,10 +261,13 @@ impl ClickClickApp {
 
         Self {
             shared,
+            root_focus: cx.focus_handle(),
             page: Page::Overview,
             snap,
             last_rev,
             toast: None,
+            profiles,
+            diagnostics: None,
             in_room,
             in_secret,
             in_ip,
@@ -245,6 +287,13 @@ impl ClickClickApp {
         let rev = self.shared.engine.revision();
         if rev != self.last_rev {
             self.last_rev = rev;
+            self.snap = self.shared.engine.snapshot();
+            cx.notify();
+        }
+    }
+
+    pub fn tick_uptime(&mut self, cx: &mut Context<Self>) {
+        if self.snap.running {
             self.snap = self.shared.engine.snapshot();
             cx.notify();
         }
@@ -326,6 +375,154 @@ impl ClickClickApp {
         self.set_toast(format!("已复制：{label}"), false, cx);
     }
 
+    fn save_current_config(&mut self, cx: &mut Context<Self>) {
+        let cfg = self.collect_config(cx);
+        match save_persisted_config(&cfg) {
+            Ok(path) => {
+                self.set_toast(format!("配置已保存至 {}", path.display()), false, cx);
+            }
+            Err(e) => self.set_toast(e, true, cx),
+        }
+    }
+
+    fn copy_invite_link(&mut self, cx: &mut Context<Self>) {
+        let cfg = self.collect_config(cx);
+        match encode_invite(&cfg) {
+            Ok(link) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(link));
+                self.set_toast(
+                    "已复制好友邀请码（ckck://），直接发到微信/QQ，好友点击「粘贴邀请码加入」即可避开 IP 冲突一键入房",
+                    false,
+                    cx,
+                );
+            }
+            Err(e) => self.set_toast(format!("无法生成邀请码：{e}"), true, cx),
+        }
+    }
+
+    fn import_from_clipboard(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = cx.read_from_clipboard() else {
+            self.set_toast("剪贴板为空，请先复制好友发来的 ckck:// 邀请码或 ckck.toml", true, cx);
+            return;
+        };
+        let Some(text) = item.text() else {
+            self.set_toast("剪贴板中没有文本内容", true, cx);
+            return;
+        };
+
+        if text.contains("ckck://v1/") {
+            match decode_invite(&text) {
+                Ok(inv) => {
+                    let base = self.collect_config(cx);
+                    let next_cfg = inv.apply_to(&base);
+                    let _ = save_persisted_config(&next_cfg);
+                    if let Ok(saved_name) = save_profile(&next_cfg.room, &next_cfg) {
+                        self.profiles = list_profiles();
+                        let mut p = self.shared.prefs.lock().unwrap();
+                        p.active_profile = saved_name;
+                        let _ = save_prefs(&p);
+                    }
+                    self.apply_config_to_inputs(&next_cfg, cx);
+                    self.set_toast(
+                        format!(
+                            "已载入房间「{}」，并自动为你分配不冲突 IP：{}！现在直接点「一键启动组网」即可",
+                            next_cfg.room, next_cfg.ip
+                        ),
+                        false,
+                        cx,
+                    );
+                }
+                Err(e) => self.set_toast(format!("解析邀请码失败：{e}"), true, cx),
+            }
+            return;
+        }
+
+        match GuiConfig::from_toml(&text) {
+            Ok(parsed) => {
+                let _ = save_persisted_config(&parsed);
+                self.apply_config_to_inputs(&parsed, cx);
+                self.set_toast(
+                    "已导入 ckck.toml 配置（如与房主共用，记得把本机虚拟 IP 改为 .2 / .3 等不冲突地址）",
+                    false,
+                    cx,
+                );
+            }
+            Err(e) => self.set_toast(
+                format!("剪贴板既非 ckck:// 邀请码也非有效 TOML：{e}"),
+                true,
+                cx,
+            ),
+        }
+    }
+
+    fn save_as_profile(&mut self, cx: &mut Context<Self>) {
+        let cfg = self.collect_config(cx);
+        let name = if cfg.room.trim().is_empty() {
+            "默认房间".to_string()
+        } else {
+            cfg.room.clone()
+        };
+        match save_profile(&name, &cfg) {
+            Ok(saved) => {
+                let _ = save_persisted_config(&cfg);
+                self.profiles = list_profiles();
+                {
+                    let mut p = self.shared.prefs.lock().unwrap();
+                    p.active_profile = saved.clone();
+                    let _ = save_prefs(&p);
+                }
+                self.set_toast(format!("已将当前房间保存为方案「{saved}」"), false, cx);
+            }
+            Err(e) => self.set_toast(e, true, cx),
+        }
+    }
+
+    fn switch_profile(&mut self, name: String, cx: &mut Context<Self>) {
+        match load_profile(&name) {
+            Ok(cfg) => {
+                let _ = save_persisted_config(&cfg);
+                {
+                    let mut p = self.shared.prefs.lock().unwrap();
+                    p.active_profile = name.clone();
+                    let _ = save_prefs(&p);
+                }
+                self.apply_config_to_inputs(&cfg, cx);
+                self.set_toast(
+                    format!("已切换至方案「{name}」（虚拟 IP：{}）", cfg.ip),
+                    false,
+                    cx,
+                );
+            }
+            Err(e) => self.set_toast(e, true, cx),
+        }
+    }
+
+    fn remove_active_profile(&mut self, cx: &mut Context<Self>) {
+        let active = self.shared.prefs.lock().unwrap().active_profile.clone();
+        if let Err(e) = delete_profile(&active) {
+            self.set_toast(e, true, cx);
+            return;
+        }
+        self.profiles = list_profiles();
+        self.set_toast(format!("已删除方案「{active}」"), false, cx);
+    }
+
+    fn run_diag(&mut self, cx: &mut Context<Self>) {
+        let cfg = self.collect_config(cx);
+        let report = self.shared.engine.run_diagnostics(&cfg);
+        let all_ok = report.iter().all(|i| i.level == DiagLevel::Ok);
+        self.diagnostics = Some(report);
+        self.set_toast(
+            if all_ok {
+                "环境与网络自检全部通过，随时可以发车！"
+            } else {
+                "自检发现待完善项，请查看下方检测结果提示"
+            },
+            !all_ok,
+            cx,
+        );
+    }
+
     fn toggle_connection(&mut self, cx: &mut Context<Self>) {
         if self.snap.running {
             self.shared.engine.stop();
@@ -336,7 +533,7 @@ impl ClickClickApp {
             match self.shared.engine.start(&cfg) {
                 Ok(()) => {
                     self.snap = self.shared.engine.snapshot();
-                    self.set_toast("虚拟局域网已启动（关闭窗口可自动驻留后台）", false, cx);
+                    self.set_toast("虚拟局域网已启动（关闭窗口可自动驻留系统托盘）", false, cx);
                 }
                 Err(e) => {
                     self.snap = self.shared.engine.snapshot();
@@ -353,7 +550,7 @@ impl ClickClickApp {
                 self.shared.autostart_enabled.store(next, Ordering::Release);
                 self.set_toast(
                     if next {
-                        "已开启开机自启（开机静默启动到系统托盘）"
+                        "已开启开机自启（开机静默驻留系统托盘）"
                     } else {
                         "已关闭开机自启"
                     },
@@ -376,17 +573,19 @@ impl ClickClickApp {
     }
 
     fn render_sidebar(&self, t: Theme, cx: &mut Context<Self>) -> Div {
-        let (status_label, status_dot, status_bg, status_fg) = match (self.snap.running, self.snap.phase.as_str()) {
-            (false, _) => ("未连接", t.muted, t.control, t.muted),
-            (true, "direct") => ("P2P 直连中", t.green, t.green_tint, t.on_green_tint),
-            (true, "relay") => ("加密中继中", t.pink, t.pink_tint, t.on_pink_tint),
-            (true, "signal") => ("信令运行中", t.accent, t.tint, t.on_tint),
-            (true, "error") => ("连接异常", t.warn, t.warn_tint, t.warn),
-            (true, _) => ("正在打洞...", t.accent, t.tint, t.on_tint),
-        };
+        let (status_label, status_dot, status_bg, status_fg) =
+            match (self.snap.running, self.snap.phase.as_str()) {
+                (false, _) => ("未连接", t.muted, t.control, t.muted),
+                (true, "direct") => ("P2P 直连中", t.green, t.green_tint, t.on_green_tint),
+                (true, "relay") => ("加密中继中", t.pink, t.pink_tint, t.on_pink_tint),
+                (true, "signal") => ("信令运行中", t.accent, t.tint, t.on_tint),
+                (true, "error") => ("连接异常", t.warn, t.warn_tint, t.warn),
+                (true, _) => ("正在打洞...", t.accent, t.tint, t.on_tint),
+            };
 
         let cur_theme = *self.shared.theme_pref.lock().unwrap();
         let autostart_on = self.shared.autostart_enabled.load(Ordering::Acquire);
+        let active_profile = self.shared.prefs.lock().unwrap().active_profile.clone();
 
         let mut nav = col().gap(px(4.));
         for page in [Page::Overview, Page::Config, Page::Games, Page::Logs] {
@@ -407,7 +606,7 @@ impl ClickClickApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .w(px(36.))
+                            .w(px(38.))
                             .h(px(20.))
                             .rounded_full()
                             .bg(rgb(if active { t.accent } else { t.control }))
@@ -432,9 +631,15 @@ impl ClickClickApp {
             );
         }
 
+        let shortcut_hint = if cfg!(target_os = "macos") {
+            "⌘W 收起托盘 · ⌘S 保存"
+        } else {
+            "Ctrl+W 托盘 · Ctrl+S 保存"
+        };
+
         col()
             .flex_none()
-            .w(px(210.))
+            .w(px(218.))
             .h_full()
             .bg(rgb(t.rail))
             .border_r_1()
@@ -443,7 +648,7 @@ impl ClickClickApp {
             .justify_between()
             .child(
                 col()
-                    .gap(px(16.))
+                    .gap(px(14.))
                     .child(
                         col()
                             .gap(px(8.))
@@ -455,36 +660,51 @@ impl ClickClickApp {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .size(px(34.))
-                                            .rounded(px(11.))
+                                            .size(px(36.))
+                                            .rounded(px(12.))
                                             .bg(rgb(t.accent))
                                             .child(
-                                                strong("CK", 13., t.on_accent)
+                                                strong("CK", 13.5, t.on_accent)
                                                     .font_family(mono_font()),
                                             ),
                                     )
                                     .child(
                                         col()
-                                            .child(strong("ClickClick", 15., t.ink))
-                                            .child(text("P2P 虚拟局域网", 11., t.muted)),
+                                            .child(strong("ClickClick", 15.5, t.ink))
+                                            .child(text(
+                                                format!("方案 · {active_profile}"),
+                                                11.,
+                                                t.muted,
+                                            )),
                                     ),
                             )
                             .child(
                                 row()
-                                    .gap(px(7.))
+                                    .justify_between()
                                     .px(px(10.))
                                     .py(px(5.))
                                     .rounded_full()
                                     .bg(rgb(status_bg))
-                                    .child(dot(status_dot))
-                                    .child(strong(status_label, 12., status_fg)),
+                                    .child(
+                                        row()
+                                            .gap(px(7.))
+                                            .child(dot(status_dot))
+                                            .child(strong(status_label, 12., status_fg)),
+                                    )
+                                    .when(self.snap.running, |s| {
+                                        s.child(mono(
+                                            format_uptime(self.snap.uptime_secs),
+                                            11.,
+                                            status_fg,
+                                        ))
+                                    }),
                             ),
                     )
                     .child(nav),
             )
             .child(
                 col()
-                    .gap(px(10.))
+                    .gap(px(9.))
                     .child(
                         cluster(t)
                             .w_full()
@@ -546,7 +766,8 @@ impl ClickClickApp {
                                 format!("核心: {}", self.snap.ckck_version),
                                 10.5,
                                 t.muted,
-                            )),
+                            ))
+                            .child(text(shortcut_hint, 10.5, t.muted)),
                     ),
             )
     }
@@ -557,15 +778,15 @@ impl ClickClickApp {
         let running = self.snap.running;
 
         let status_summary = match (running, self.snap.phase.as_str()) {
-            (false, _) => "点击右侧按钮即可创建或加入加密虚拟局域网，支持 MC / 饥荒 / 胡闹厨房跨网联机。",
-            (true, "direct") => "已与好友建立点对点 ChaCha20-Poly1305 加密直连隧道，关闭窗口将保持后台运行。",
-            (true, "relay") => "已通过零知识加密中继连通，后台正在每 5 秒持续探测升级回直连。",
+            (false, _) => "点击右侧一键启动，或直接粘贴好友发来的 ckck:// 邀请码秒进同一虚拟局域网。",
+            (true, "direct") => "已建立点对点 ChaCha20-Poly1305 加密直连隧道，关闭窗口将保持后台运行。",
+            (true, "relay") => "已通过零知识加密中继连通，后台每 5 秒持续探测并自动升级回直连。",
             (true, "signal") => "自建信令与中继节点正在运行，好友填入公网地址即可加入房间。",
-            (true, "error") => "核心进程报告错误，请前往「实时日志」排查或检查房间配置。",
+            (true, "error") => "核心进程报告错误，请点击下方查看日志或运行一键自检。",
             (true, _) => "正在联系信令服务器交换公网端点并执行 NAT UDP 打洞...",
         };
 
-        let hero = card_pad(t)
+        let mut hero = card_pad(t)
             .child(
                 row()
                     .justify_between()
@@ -591,7 +812,14 @@ impl ClickClickApp {
                                         format!("房间 {}", cfg.room),
                                         t.tint,
                                         t.on_tint,
-                                    )),
+                                    ))
+                                    .when(running, |s| {
+                                        s.child(badge(
+                                            format!("已运行 {}", format_uptime(self.snap.uptime_secs)),
+                                            t.green_tint,
+                                            t.on_green_tint,
+                                        ))
+                                    }),
                             )
                             .child(text(status_summary, 12.5, t.muted)),
                     )
@@ -616,7 +844,52 @@ impl ClickClickApp {
                         .px(px(20.))
                     }),
             )
-            .child(divider(t))
+            .child(
+                row()
+                    .justify_between()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .py(px(9.))
+                    .rounded(px(12.))
+                    .bg(rgb(t.paper))
+                    .border_1()
+                    .border_color(rgb(t.line))
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .child(badge("好友秒进", t.pink_tint, t.on_pink_tint))
+                            .child(text(
+                                "邀请码自动帮好友顺延虚拟 IP（如 .1 → .2），免手填免冲突",
+                                12.,
+                                t.muted,
+                            )),
+                    )
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .child(mini_pill(
+                                "ov-copy-invite",
+                                "复制好友邀请码",
+                                true,
+                                t,
+                                cx.listener(|this, _, _, cx| this.copy_invite_link(cx)),
+                            ))
+                            .child(mini_pill(
+                                "ov-paste-invite",
+                                "粘贴邀请码加入",
+                                false,
+                                t,
+                                cx.listener(|this, _, _, cx| this.import_from_clipboard(cx)),
+                            ))
+                            .child(mini_pill(
+                                "ov-run-diag",
+                                "环境自检",
+                                false,
+                                t,
+                                cx.listener(|this, _, _, cx| this.run_diag(cx)),
+                            )),
+                    ),
+            )
             .child(
                 row()
                     .gap(px(12.))
@@ -653,6 +926,79 @@ impl ClickClickApp {
                     )),
             );
 
+        if let Some(ref err) = self.snap.last_error {
+            hero = hero.child(
+                row()
+                    .justify_between()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(10.))
+                    .bg(rgb(t.warn_tint))
+                    .child(mono(err.clone(), 11.5, t.warn))
+                    .child(mini_pill(
+                        "err-go-logs",
+                        "查看日志 →",
+                        false,
+                        t,
+                        cx.listener(|this, _, _, cx| {
+                            this.page = Page::Logs;
+                            cx.notify();
+                        }),
+                    )),
+            );
+        }
+
+        // Optional diagnostics card
+        let diag_card = self.diagnostics.as_ref().map(|items| {
+            let mut list = col().gap(px(6.));
+            for item in items {
+                let (tag, bg, fg) = match item.level {
+                    DiagLevel::Ok => ("正常", t.green_tint, t.on_green_tint),
+                    DiagLevel::Warn => ("提示", t.pink_tint, t.on_pink_tint),
+                    DiagLevel::Fail => ("异常", t.warn_tint, t.warn),
+                };
+                list = list.child(
+                    row()
+                        .gap(px(10.))
+                        .px(px(12.))
+                        .py(px(7.))
+                        .rounded(px(10.))
+                        .bg(rgb(t.paper))
+                        .child(badge(tag, bg, fg))
+                        .child(strong(item.label, 12.5, t.ink).w(px(110.)))
+                        .child(text(item.detail.clone(), 12., t.muted).flex_1()),
+                );
+            }
+            card_pad(t)
+                .child(
+                    row()
+                        .justify_between()
+                        .child(strong("环境与网络自检报告", 14., t.ink))
+                        .child(
+                            row()
+                                .gap(px(6.))
+                                .child(mini_pill(
+                                    "diag-rerun",
+                                    "重新检测",
+                                    true,
+                                    t,
+                                    cx.listener(|this, _, _, cx| this.run_diag(cx)),
+                                ))
+                                .child(mini_pill(
+                                    "diag-close",
+                                    "收起",
+                                    false,
+                                    t,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.diagnostics = None;
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                )
+                .child(list)
+        });
+
         // Peer list card
         let mut peers_body = col().gap(px(6.));
         if self.snap.peers.is_empty() {
@@ -663,7 +1009,7 @@ impl ClickClickApp {
                     .bg(rgb(t.paper))
                     .child(text(
                         if running {
-                            "暂无其他好友上线。把相同房间名、密钥与信令地址发给朋友，即可自动组成全互联 Mesh 网络。"
+                            "暂无其他好友上线。点击上方「复制好友邀请码」发给朋友，好友一键粘贴启动即可自动组成全互联 Mesh 网络。"
                         } else {
                             "启动组网后，这里将实时显示每位好友的虚拟 IP、直连/中继状态与 RTT 延迟。"
                         },
@@ -692,7 +1038,10 @@ impl ClickClickApp {
                             row()
                                 .gap(px(10.))
                                 .child(badge(mode_text, bg, fg))
-                                .child(mono(peer.vip.clone(), 13.5, t.ink).font_weight(FontWeight::SEMIBOLD))
+                                .child(
+                                    mono(peer.vip.clone(), 13.5, t.ink)
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                )
                                 .child(mono(peer.endpoint.clone(), 12., t.muted)),
                         )
                         .child(
@@ -734,7 +1083,6 @@ impl ClickClickApp {
             )
             .child(peers_body);
 
-        // Quick game copy strip
         let mc_addr = format!("{vip}:25565");
         let dst_cmd = format!("c_connect(\"{vip}\", 10999)");
 
@@ -742,8 +1090,8 @@ impl ClickClickApp {
             .gap(px(12.))
             .child(self.quick_game_card(
                 "Minecraft 联机",
-                "房主开放局域网后，好友直接输入下方地址：",
-                mc_addr.clone(),
+                "房主开放局域网后，好友输入：",
+                mc_addr,
                 "quick-mc",
                 t.green_tint,
                 t.on_green_tint,
@@ -752,8 +1100,8 @@ impl ClickClickApp {
             ))
             .child(self.quick_game_card(
                 "饥荒联机版 DST",
-                "好友按 ~ 打开控制台粘贴直连命令：",
-                dst_cmd.clone(),
+                "好友按 ~ 打开控制台粘贴：",
+                dst_cmd,
                 "quick-dst",
                 t.pink_tint,
                 t.on_pink_tint,
@@ -762,8 +1110,8 @@ impl ClickClickApp {
             ))
             .child(self.quick_game_card(
                 "胡闹厨房 Overcooked!",
-                "已支持局域网组播/广播转发，游戏内直选局域网房间：",
-                vip.clone(),
+                "已支持局域网组播广播发现：",
+                vip,
                 "quick-oc",
                 t.tint,
                 t.on_tint,
@@ -771,37 +1119,11 @@ impl ClickClickApp {
                 cx,
             ));
 
-        // Background + environment footer hint
-        let env_tip = row()
-            .justify_between()
-            .px(px(14.))
-            .py(px(10.))
-            .rounded(px(14.))
-            .bg(rgb(t.surface))
-            .border_1()
-            .border_color(rgb(t.line))
-            .child(text(
-                "后台常驻模式：点击右上角关闭窗口不会断开联机，软件将静默驻留在系统托盘。",
-                12.,
-                t.muted,
-            ))
-            .child(mini_pill(
-                "go-config",
-                "修改房间配置 →",
-                true,
-                t,
-                cx.listener(|this, _, _, cx| {
-                    this.page = Page::Config;
-                    cx.notify();
-                }),
-            ));
-
-        col()
-            .gap(px(14.))
-            .child(hero)
-            .child(peers_card)
-            .child(games_strip)
-            .child(env_tip)
+        let mut page = col().gap(px(14.)).child(hero);
+        if let Some(dc) = diag_card {
+            page = page.child(dc);
+        }
+        page.child(peers_card).child(games_strip)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -823,9 +1145,7 @@ impl ClickClickApp {
             .rounded(px(12.))
             .bg(rgb(bg));
 
-        let mut header = row()
-            .justify_between()
-            .child(strong(title, 11.5, fg));
+        let mut header = row().justify_between().child(strong(title, 11.5, fg));
 
         if let Some((btn_label, copy_val)) = copy {
             header = header.child(mini_pill(
@@ -895,6 +1215,67 @@ impl ClickClickApp {
         let autostart_on = self.shared.autostart_enabled.load(Ordering::Acquire);
         let secret_masked = self.in_secret.read(cx).is_masked();
 
+        // Multi-room Profiles Strip
+        let mut profile_pills = row().gap(px(6.)).flex_wrap();
+        if self.profiles.is_empty() {
+            profile_pills = profile_pills.child(text(
+                "尚未保存多房间方案（填好房间参数后点右侧「保存为方案」即可一键切换 MC / 饥荒 / 胡闹厨房）",
+                12.,
+                t.muted,
+            ));
+        } else {
+            for (idx, name) in self.profiles.iter().enumerate() {
+                let is_active = prefs.active_profile == *name;
+                let pname = name.clone();
+                profile_pills = profile_pills.child(mini_pill(
+                    SharedString::from(format!("prof-{idx}")),
+                    name.clone(),
+                    is_active,
+                    t,
+                    cx.listener(move |this, _, _, cx| {
+                        this.switch_profile(pname.clone(), cx);
+                    }),
+                ));
+            }
+        }
+
+        let profiles_card = card_pad(t)
+            .child(
+                row()
+                    .justify_between()
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .child(strong("多房间方案", 14.5, t.ink))
+                            .child(badge(
+                                format!("当前：{}", prefs.active_profile),
+                                t.tint,
+                                t.on_tint,
+                            )),
+                    )
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .child(mini_pill(
+                                "prof-save",
+                                "保存当前为方案",
+                                true,
+                                t,
+                                cx.listener(|this, _, _, cx| this.save_as_profile(cx)),
+                            ))
+                            .when(!self.profiles.is_empty(), |s| {
+                                s.child(mini_pill(
+                                    "prof-del",
+                                    "删除当前方案",
+                                    false,
+                                    t,
+                                    cx.listener(|this, _, _, cx| this.remove_active_profile(cx)),
+                                ))
+                            }),
+                    ),
+            )
+            .child(profile_pills);
+
         let mode_bar = card_pad(t).child(
             row()
                 .justify_between()
@@ -934,7 +1315,7 @@ impl ClickClickApp {
 
         let main_form = if cfg.mode == "up" {
             card_pad(t)
-                .child(strong("房间与组网参数", 14.5, t.ink))
+                .child(strong("房间与组网参数（支持 Tab 切换、双击全选）", 14.5, t.ink))
                 .child(
                     row()
                         .gap(px(12.))
@@ -1112,7 +1493,6 @@ impl ClickClickApp {
                 ))
         };
 
-        // Desktop & network toggles
         let toggles_card = group(t)
             .child(self.switch_row(
                 "sw-autostart",
@@ -1190,34 +1570,29 @@ impl ClickClickApp {
                 }),
             ));
 
-        let actions_bar = row()
-            .justify_between()
-            .gap(px(10.))
+        let actions_bar = col()
+            .gap(px(8.))
             .child(
                 row()
                     .gap(px(8.))
+                    .flex_wrap()
                     .child(button(
                         "btn-save-cfg",
                         "保存配置 (ckck.toml)",
                         true,
                         t,
-                        cx.listener(|this, _, _, cx| {
-                            let cfg = this.collect_config(cx);
-                            match save_persisted_config(&cfg) {
-                                Ok(path) => {
-                                    this.set_toast(
-                                        format!("配置已保存至 {}", path.display()),
-                                        false,
-                                        cx,
-                                    );
-                                }
-                                Err(e) => this.set_toast(e, true, cx),
-                            }
-                        }),
+                        cx.listener(|this, _, _, cx| this.save_current_config(cx)),
+                    ))
+                    .child(button(
+                        "btn-copy-invite",
+                        "复制好友邀请码 (ckck://)",
+                        false,
+                        t,
+                        cx.listener(|this, _, _, cx| this.copy_invite_link(cx)),
                     ))
                     .child(button(
                         "btn-copy-toml",
-                        "复制 TOML 发给好友",
+                        "复制 TOML",
                         false,
                         t,
                         cx.listener(|this, _, _, cx| {
@@ -1226,38 +1601,22 @@ impl ClickClickApp {
                         }),
                     ))
                     .child(button(
-                        "btn-import-toml",
-                        "从剪贴板导入 TOML",
+                        "btn-import-clip",
+                        "粘贴导入邀请码 / TOML",
                         false,
                         t,
-                        cx.listener(|this, _, _, cx| {
-                            let Some(item) = cx.read_from_clipboard() else {
-                                this.set_toast("剪贴板为空，请先复制 ckck.toml 内容", true, cx);
-                                return;
-                            };
-                            let Some(text) = item.text() else {
-                                this.set_toast("剪贴板中无文本内容", true, cx);
-                                return;
-                            };
-                            match GuiConfig::from_toml(&text) {
-                                Ok(parsed) => {
-                                    let _ = save_persisted_config(&parsed);
-                                    this.apply_config_to_inputs(&parsed, cx);
-                                    this.set_toast(
-                                        "已导入 TOML 配置（记得把本机虚拟 IP 改为不冲突的地址，如 .2 / .3）",
-                                        false,
-                                        cx,
-                                    );
-                                }
-                                Err(e) => this.set_toast(format!("导入失败：{e}"), true, cx),
-                            }
-                        }),
+                        cx.listener(|this, _, _, cx| this.import_from_clipboard(cx)),
                     )),
             )
-            .child(mono(self.snap.config_path.clone(), 11., t.muted));
+            .child(mono(
+                format!("配置文件路径：{}", self.snap.config_path),
+                11.,
+                t.muted,
+            ));
 
         col()
             .gap(px(14.))
+            .child(profiles_card)
             .child(mode_bar)
             .child(main_form)
             .child(toggles_card)
@@ -1317,7 +1676,7 @@ impl ClickClickApp {
                 "Minecraft（Java 版 / 基岩版）",
                 "支持 2~32 人开黑 · 局域网组播 224.0.2.60 自动广播",
                 &[
-                    "1. 房主设置虚拟 IP 为 10.10.0.1/24，好友依次设置为 .2 / .3 / .4 并启动组网。",
+                    "1. 房主点「复制好友邀请码」发给朋友们，朋友点「粘贴邀请码加入」会自动分配不冲突 IP（.2 / .3 / .4）。",
                     "2. 房主进入单人存档 → 暂停菜单 →「对局域网开放」记下端口号（如 25565 或随机端口）。",
                     "3. 好友进入「多人游戏」→ 局域网列表会自动刷出世界，或点「直接连接」输入房主虚拟 IP:端口。",
                 ],
@@ -1347,7 +1706,7 @@ impl ClickClickApp {
                 "胡闹厨房（Overcooked! 2 / 全都好吃）",
                 "双人 / 四人异地合作 · L3 广播转发直连",
                 &[
-                    "1. 房主与好友使用同一房间名、共享密钥，并分配同网段虚拟 IP（10.10.0.1 ~ .4）。",
+                    "1. 房主与好友使用同一邀请码组网，并分配同网段虚拟 IP（10.10.0.1 ~ .4）。",
                     "2. 若双方都是运营商双对称 NAT，ClickClick 会自动启用加密中继兜底并持续探测升级直连。",
                     "3. 在游戏中选择「局域网联机 / 邀请」，即可通过虚拟局域网稳定低延迟一起做菜。",
                 ],
@@ -1414,7 +1773,7 @@ impl ClickClickApp {
 
     fn render_logs(&self, t: Theme, cx: &mut Context<Self>) -> Div {
         let mut lines_col = col().gap(px(3.));
-        for line in self.snap.logs.iter().rev().take(180).rev() {
+        for line in self.snap.logs.iter().rev().take(200).rev() {
             let color = if line.contains("DIRECT") || line.contains("UPGRADED") {
                 t.green
             } else if line.contains("RELAY") {
@@ -1439,7 +1798,7 @@ impl ClickClickApp {
                         col()
                             .child(strong("实时运行日志", 15., t.ink))
                             .child(text(
-                                format!("共 {} 条记录（展示最新 180 条）", self.snap.logs.len()),
+                                format!("共 {} 条记录（展示最新 200 条）", self.snap.logs.len()),
                                 11.5,
                                 t.muted,
                             )),
@@ -1472,7 +1831,7 @@ impl ClickClickApp {
                 div()
                     .id("logs-scroll")
                     .w_full()
-                    .h(px(430.))
+                    .h(px(450.))
                     .overflow_y_scroll()
                     .p(px(12.))
                     .rounded(px(12.))
@@ -1507,11 +1866,12 @@ impl Render for ClickClickApp {
             right_pane = right_pane.child(
                 row()
                     .justify_between()
+                    .gap(px(10.))
                     .px(px(14.))
                     .py(px(9.))
                     .rounded(px(12.))
                     .bg(rgb(bg))
-                    .child(strong(msg.clone(), 12.5, fg))
+                    .child(strong(msg.clone(), 12.5, fg).flex_1())
                     .child(mini_pill(
                         "toast-close",
                         "知道了",
@@ -1528,6 +1888,33 @@ impl Render for ClickClickApp {
         right_pane = right_pane.child(page_content);
 
         div()
+            .track_focus(&self.root_focus)
+            .on_action(cx.listener(|_, _: &HideToTray, window, _| {
+                window.remove_window();
+            }))
+            .on_action(cx.listener(|this, _: &SaveConfig, _, cx| {
+                this.save_current_config(cx);
+            }))
+            .on_action(cx.listener(|this, _: &CopyLocalIp, _, cx| {
+                let vip = this.shared.config.lock().unwrap().virtual_ip_only();
+                this.copy_text(vip, "本机虚拟 IP", cx);
+            }))
+            .on_action(cx.listener(|this, _: &NavOverview, _, cx| {
+                this.page = Page::Overview;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &NavConfig, _, cx| {
+                this.page = Page::Config;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &NavGames, _, cx| {
+                this.page = Page::Games;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &NavLogs, _, cx| {
+                this.page = Page::Logs;
+                cx.notify();
+            }))
             .flex()
             .flex_row()
             .size_full()
